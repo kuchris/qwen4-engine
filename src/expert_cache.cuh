@@ -47,6 +47,8 @@ public:
 
     std::vector<ExpertLayerMeta> layer_meta;
     std::vector<uint8_t*> host_layer_ptrs;
+    std::vector<uint8_t*> dev_host_layer_ptrs; // UVA mapped device pointers for zero-sync GPU miss reads!
+    int32_t* d_key_to_slot = nullptr;          // GPU mirror of key_to_slot for on-device LRU resolve
     uint8_t* d_slab = nullptr;
 
     std::vector<int32_t> key_to_slot;
@@ -66,6 +68,7 @@ public:
     ~GPUExpertCache() {
         if (d_slab) cudaFree(d_slab);
         if (d_mtp_slab) cudaFree(d_mtp_slab);
+        if (d_key_to_slot) cudaFree(d_key_to_slot);
         for (auto* p : host_layer_ptrs) {
             if (p) {
                 cudaHostUnregister(p);
@@ -83,6 +86,7 @@ public:
 
         layer_meta.resize(n_layers);
         host_layer_ptrs.resize(n_layers, nullptr);
+        dev_host_layer_ptrs.resize(n_layers, nullptr);
         slot_stride = 0;
 
         size_t total_host_bytes = 0;
@@ -131,8 +135,11 @@ public:
                 std::memcpy(dst + m.gate_bytes,              tu.data + (size_t)e * m.up_bytes,   m.up_bytes);
                 std::memcpy(dst + m.gate_bytes + m.up_bytes, td.data + (size_t)e * m.down_bytes, m.down_bytes);
             }
-            // Pin 2MB HugePages for full-speed async PCIe DMA + 64 GB/s zero-TLB-miss CPU DDR5!
-            CUDA_CHECK(cudaHostRegister(hp, lbytes, cudaHostRegisterDefault));
+            // Pin 2MB HugePages with Mapped UVA for async PCIe DMA, 64 GB/s CPU DDR5, AND zero-sync GPU UVA reads!
+            CUDA_CHECK(cudaHostRegister(hp, lbytes, cudaHostRegisterDefault | cudaHostRegisterMapped));
+            void* d_hp = nullptr;
+            CUDA_CHECK(cudaHostGetDevicePointer(&d_hp, hp, 0));
+            dev_host_layer_ptrs[il] = static_cast<uint8_t*>(d_hp);
         }
 
         // Dedicated 64-slot cache for blk.40 (~138 MB) so main cache stays compact at 1.90 MB/slot!
@@ -166,6 +173,9 @@ public:
 
         // Pre-load learned hot experts if profile exists (~0.5s H2D -> instant 85-90% hit rate!)
         load_profile_if_exists();
+
+        CUDA_CHECK(cudaMalloc(&d_key_to_slot, (size_t)max_possible * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemcpy(d_key_to_slot, key_to_slot.data(), (size_t)max_possible * sizeof(int32_t), cudaMemcpyHostToDevice));
 
         fprintf(stderr, "[ExpertCache] Allocated %.2f GB main VRAM slab (%d slots, %.1f%%) + %.0f MB MTP cache (%d slots)\n",
                 slab_bytes / 1e9, num_slots, 100.0 * num_slots / max_possible,
@@ -426,6 +436,9 @@ public:
             slot_pinned[s] = 0;
         }
         num_slots = new_num;
+        if (d_key_to_slot) {
+            CUDA_CHECK(cudaMemcpy(d_key_to_slot, key_to_slot.data(), key_to_slot.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        }
         return d_slab + (size_t)num_slots * slot_stride;
     }
 
@@ -435,6 +448,13 @@ public:
 
     void release_borrowed_slots() {
         num_slots = total_slots;
+    }
+
+    void sync_gpu_table(cudaStream_t stream) {
+        if (d_key_to_slot) {
+            CUDA_CHECK(cudaMemcpyAsync(d_key_to_slot, key_to_slot.data(),
+                                       key_to_slot.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        }
     }
 
     double hit_rate() const {

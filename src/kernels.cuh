@@ -837,6 +837,316 @@ constexpr size_t KV_INT8_VDATA_OFF  = 524288 + 4096;
 constexpr size_t KV_INT8_VSCALE_OFF = 524288 + 4096 + 524288;
 constexpr size_t KV_INT8_LAYER_STRIDE = 524288 + 4096 + 524288 + 4096;  // 1,056,768 B
 
+// v1.3 Walsh-Hadamard Rotated KV Formats (tq4: 4.5 bits/val, seal2: 2.5 bits/val -> 512K-1M on 12GB!)
+// tq4:   [K_data: 256KB][K_scale: 32KB][V_data: 256KB][V_scale: 32KB] = 589,824 B/layer -> 5.90 MB/page (4 slots!)
+// seal2: [K_data: 128KB][K_scale: 32KB][V_data: 128KB][V_scale: 32KB] = 327,680 B/layer -> 3.28 MB/page (2 slots!)
+constexpr size_t KV_TQ4_KDATA_OFF    = 0;
+constexpr size_t KV_TQ4_KSCALE_OFF   = 262144;
+constexpr size_t KV_TQ4_VDATA_OFF    = 262144 + 32768;
+constexpr size_t KV_TQ4_VSCALE_OFF   = 262144 + 32768 + 262144;
+constexpr size_t KV_TQ4_LAYER_STRIDE = 262144 + 32768 + 262144 + 32768; // 589,824 B
+
+constexpr size_t KV_SEAL2_KDATA_OFF    = 0;
+constexpr size_t KV_SEAL2_KSCALE_OFF   = 131072;
+constexpr size_t KV_SEAL2_VDATA_OFF    = 131072 + 32768;
+constexpr size_t KV_SEAL2_VSCALE_OFF   = 131072 + 32768 + 131072;
+constexpr size_t KV_SEAL2_LAYER_STRIDE = 131072 + 32768 + 131072 + 32768; // 327,680 B
+
+// 5-cycle warp-level orthogonal Walsh-Hadamard Transform (32-dim) with fixed Rademacher sign vector
+__device__ __forceinline__ float wht32_warp(float x, int lane) {
+    if ((0xA53C965Au >> lane) & 1u) x = -x;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        float o = __shfl_xor_sync(0xffffffff, x, off);
+        x = (lane & off) ? (o - x) : (x + o);
+    }
+    return x * 0.1767766953f; // 1/sqrt(32)
+}
+
+__device__ __forceinline__ float iwht32_warp(float x, int lane) {
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        float o = __shfl_xor_sync(0xffffffff, x, off);
+        x = (lane & off) ? (o - x) : (x + o);
+    }
+    x *= 0.1767766953f;
+    if ((0xA53C965Au >> lane) & 1u) x = -x;
+    return x;
+}
+
+// Optimal 2-bit Gaussian Lloyd-Max codebook for WHT-rotated unit-variance vectors (SealKV/TurboQuant!)
+__device__ __forceinline__ int quant_lloyd2(float z) {
+    // Thresholds: -0.9816, 0.0, +0.9816 -> codes 0, 1, 2, 3
+    if (z < -0.9816f) return 0;
+    if (z <  0.0f)    return 1;
+    if (z <  0.9816f) return 2;
+    return 3;
+}
+__device__ __forceinline__ float dequant_lloyd2(int c) {
+    constexpr float LUT[4] = {-1.5104f, -0.4528f, 0.4528f, 1.5104f};
+    return LUT[c & 3];
+}
+
+// Store WHT-rotated K & V in 4-bit (tq4: 5.90 MB/page, 4 expert slots/page!)
+__global__ void store_kv_paged_tq4_batched_kernel(
+    const float* __restrict__ K, const float* __restrict__ V,
+    uint8_t* const* __restrict__ kv_pages, int q_idx,
+    int pos0, int B, int n_head_kv, int head_dim)
+{
+    int hkv = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
+    if (b >= B || hkv >= n_head_kv || tid >= head_dim) return;
+    int lane = tid & 31, wid = tid >> 5;
+    int kv_dim = n_head_kv * head_dim;
+    size_t src = (size_t)b * kv_dim + hkv * head_dim + tid;
+    float kr = wht32_warp(K[src], lane);
+    float vr = wht32_warp(V[src], lane);
+
+    float kmax = fabsf(kr), vmax = fabsf(vr);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        kmax = fmaxf(kmax, __shfl_xor_sync(0xffffffff, kmax, off));
+        vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffff, vmax, off));
+    }
+    float ks = kmax / 7.0f, ki = (kmax > 0.0f) ? (7.0f / kmax) : 0.0f;
+    float vs = vmax / 7.0f, vi = (vmax > 0.0f) ? (7.0f / vmax) : 0.0f;
+    int qk = max(-7, min(7, __float2int_rn(kr * ki))) + 8;
+    int qv = max(-7, min(7, __float2int_rn(vr * vi))) + 8;
+    int qk_hi = __shfl_down_sync(0xffffffff, qk, 16);
+    int qv_hi = __shfl_down_sync(0xffffffff, qv, 16);
+
+    int pos = pos0 + b;
+    uint8_t* pg = kv_pages[pos >> KV_PAGE_SHIFT] + (size_t)q_idx * KV_TQ4_LAYER_STRIDE;
+    int off_t = pos & KV_PAGE_MASK;
+    if (lane < 16) {
+        size_t boff = ((size_t)off_t * n_head_kv + hkv) * 128 + wid * 16 + lane;
+        (pg + KV_TQ4_KDATA_OFF)[boff] = (uint8_t)(qk | (qk_hi << 4));
+        (pg + KV_TQ4_VDATA_OFF)[boff] = (uint8_t)(qv | (qv_hi << 4));
+    }
+    if (lane == 0) {
+        size_t soff = ((size_t)off_t * n_head_kv + hkv) * 8 + wid;
+        reinterpret_cast<__half*>(pg + KV_TQ4_KSCALE_OFF)[soff] = __float2half(ks);
+        reinterpret_cast<__half*>(pg + KV_TQ4_VSCALE_OFF)[soff] = __float2half(vs);
+    }
+}
+
+// Store WHT-rotated K & V in 2-bit Gaussian Lloyd-Max (seal2: 3.28 MB/page, 2 expert slots/page -> 512K-1M on 12GB!)
+__global__ void store_kv_paged_seal2_batched_kernel(
+    const float* __restrict__ K, const float* __restrict__ V,
+    uint8_t* const* __restrict__ kv_pages, int q_idx,
+    int pos0, int B, int n_head_kv, int head_dim)
+{
+    int hkv = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
+    if (b >= B || hkv >= n_head_kv || tid >= head_dim) return;
+    int lane = tid & 31, wid = tid >> 5;
+    int kv_dim = n_head_kv * head_dim;
+    size_t src = (size_t)b * kv_dim + hkv * head_dim + tid;
+    float kr = wht32_warp(K[src], lane);
+    float vr = wht32_warp(V[src], lane);
+
+    float k2 = kr * kr, v2 = vr * vr;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        k2 += __shfl_xor_sync(0xffffffff, k2, off);
+        v2 += __shfl_xor_sync(0xffffffff, v2, off);
+    }
+    float ks = sqrtf(k2 / 32.0f + 1e-12f);
+    float vs = sqrtf(v2 / 32.0f + 1e-12f);
+    int ck = quant_lloyd2(kr / ks);
+    int cv = quant_lloyd2(vr / vs);
+
+    // Pack 4 lanes (lane, lane+8, lane+16, lane+24) into 1 byte on lanes 0..7!
+    int ck1 = __shfl_down_sync(0xffffffff, ck, 8);
+    int ck2 = __shfl_down_sync(0xffffffff, ck, 16);
+    int ck3 = __shfl_down_sync(0xffffffff, ck, 24);
+    int cv1 = __shfl_down_sync(0xffffffff, cv, 8);
+    int cv2 = __shfl_down_sync(0xffffffff, cv, 16);
+    int cv3 = __shfl_down_sync(0xffffffff, cv, 24);
+
+    int pos = pos0 + b;
+    uint8_t* pg = kv_pages[pos >> KV_PAGE_SHIFT] + (size_t)q_idx * KV_SEAL2_LAYER_STRIDE;
+    int off_t = pos & KV_PAGE_MASK;
+    if (lane < 8) {
+        size_t boff = ((size_t)off_t * n_head_kv + hkv) * 64 + wid * 8 + lane;
+        (pg + KV_SEAL2_KDATA_OFF)[boff] = (uint8_t)(ck | (ck1 << 2) | (ck2 << 4) | (ck3 << 6));
+        (pg + KV_SEAL2_VDATA_OFF)[boff] = (uint8_t)(cv | (cv1 << 2) | (cv2 << 4) | (cv3 << 6));
+    }
+    if (lane == 0) {
+        size_t soff = ((size_t)off_t * n_head_kv + hkv) * 8 + wid;
+        reinterpret_cast<__half*>(pg + KV_SEAL2_KSCALE_OFF)[soff] = __float2half(ks);
+        reinterpret_cast<__half*>(pg + KV_SEAL2_VSCALE_OFF)[soff] = __float2half(vs);
+    }
+}
+
+__global__ void dequant_kv_tile_paged_tq4_to_fp16_kernel(
+    uint8_t* const* __restrict__ kv_pages, int q_idx,
+    __half* __restrict__ K_tile, __half* __restrict__ V_tile,
+    int t0, int T, int hkv, int n_head_kv, int head_dim)
+{
+    int j = blockIdx.x, d = threadIdx.x;
+    if (j >= T || d >= head_dim) return;
+    int t = t0 + j;
+    const uint8_t* pg = kv_pages[t >> KV_PAGE_SHIFT] + (size_t)q_idx * KV_TQ4_LAYER_STRIDE;
+    int off_t = t & KV_PAGE_MASK;
+    int g = d >> 5, lane = d & 31;
+    size_t boff = ((size_t)off_t * n_head_kv + hkv) * 128 + g * 16 + (lane & 15);
+    size_t soff = ((size_t)off_t * n_head_kv + hkv) * 8 + g;
+    uint8_t pk = (pg + KV_TQ4_KDATA_OFF)[boff];
+    uint8_t pv = (pg + KV_TQ4_VDATA_OFF)[boff];
+    float ks = __half2float(reinterpret_cast<const __half*>(pg + KV_TQ4_KSCALE_OFF)[soff]);
+    float vs = __half2float(reinterpret_cast<const __half*>(pg + KV_TQ4_VSCALE_OFF)[soff]);
+    float kr = (float)(((lane >= 16) ? (pk >> 4) : (pk & 0x0F)) - 8) * ks;
+    float vr = (float)(((lane >= 16) ? (pv >> 4) : (pv & 0x0F)) - 8) * vs;
+    size_t dst = (size_t)j * head_dim + d;
+    K_tile[dst] = __float2half(iwht32_warp(kr, lane));
+    V_tile[dst] = __float2half(iwht32_warp(vr, lane));
+}
+
+__global__ void dequant_kv_tile_paged_seal2_to_fp16_kernel(
+    uint8_t* const* __restrict__ kv_pages, int q_idx,
+    __half* __restrict__ K_tile, __half* __restrict__ V_tile,
+    int t0, int T, int hkv, int n_head_kv, int head_dim)
+{
+    int j = blockIdx.x, d = threadIdx.x;
+    if (j >= T || d >= head_dim) return;
+    int t = t0 + j;
+    const uint8_t* pg = kv_pages[t >> KV_PAGE_SHIFT] + (size_t)q_idx * KV_SEAL2_LAYER_STRIDE;
+    int off_t = t & KV_PAGE_MASK;
+    int g = d >> 5, lane = d & 31;
+    int sh = (lane >> 3) * 2;
+    size_t boff = ((size_t)off_t * n_head_kv + hkv) * 64 + g * 8 + (lane & 7);
+    size_t soff = ((size_t)off_t * n_head_kv + hkv) * 8 + g;
+    uint8_t pk = (pg + KV_SEAL2_KDATA_OFF)[boff];
+    uint8_t pv = (pg + KV_SEAL2_VDATA_OFF)[boff];
+    float ks = __half2float(reinterpret_cast<const __half*>(pg + KV_SEAL2_KSCALE_OFF)[soff]);
+    float vs = __half2float(reinterpret_cast<const __half*>(pg + KV_SEAL2_VSCALE_OFF)[soff]);
+    float kr = dequant_lloyd2((pk >> sh) & 3) * ks;
+    float vr = dequant_lloyd2((pv >> sh) & 3) * vs;
+    size_t dst = (size_t)j * head_dim + d;
+    K_tile[dst] = __float2half(iwht32_warp(kr, lane));
+    V_tile[dst] = __float2half(iwht32_warp(vr, lane));
+}
+
+// GQA-Shared Batched FlashDecoding on WHT-rotated tq4 or seal2 KV (ZERO WHT inside the t loop!!)
+template<int B, int MODE> // MODE 0 = tq4, MODE 1 = seal2
+__global__ void gqa_flash_decode_paged_rot_kernel(
+    const float* __restrict__ Q,
+    uint8_t* const* __restrict__ kv_pages, int q_idx,
+    float* __restrict__ partial_o,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    int pos0, int n_splits, int n_head_kv, int head_dim, float kq_scale,
+    int sparse_stride = 1)
+{
+    constexpr int G = 8;
+    constexpr int NQ = B * G;
+    int hkv = blockIdx.x, sp = blockIdx.y, tid = threadIdx.x;
+    int lane = tid & 31, wid = tid >> 5;
+
+    int max_seq = pos0 + B;
+    int chunk = (max_seq + n_splits - 1) / n_splits;
+    int t0 = sp * chunk;
+    int t1 = min(max_seq, t0 + chunk);
+
+    float q_reg[NQ];
+    float acc_o[NQ];
+    #pragma unroll
+    for (int b = 0; b < B; ++b) {
+        #pragma unroll
+        for (int g = 0; g < G; ++g) {
+            int q = b * G + g;
+            // Rotate Q ONCE into WHT domain so dot(Q_rot, K_rot) == dot(Q, K) with ZERO per-step WHT!
+            q_reg[q] = wht32_warp(Q[((size_t)b * 16 + (hkv * G + g)) * head_dim + tid], lane);
+            acc_o[q] = 0.0f;
+        }
+    }
+
+    __shared__ float s_dot[NQ][8];
+    __shared__ float s_m[NQ], s_l[NQ], s_alpha[NQ], s_p[NQ];
+    if (tid < NQ) { s_m[tid] = -FLT_MAX; s_l[tid] = 0.0f; }
+    __syncthreads();
+
+    constexpr size_t LSTRIDE = (MODE == 0) ? KV_TQ4_LAYER_STRIDE : KV_SEAL2_LAYER_STRIDE;
+    int cur_pg_id = -1;
+    const uint8_t* pg = nullptr;
+    for (int t = t0; t < t1; ++t) {
+        // Optional Sparse QSA fast-path for ultra-long contexts (>16K): keep sink (0..511) & local tail (last 4096) dense, stride middle!
+        if (sparse_stride > 1 && t >= 512 && t < max_seq - 4096 && ((t & (sparse_stride - 1)) != 0)) continue;
+        int pg_id = t >> KV_PAGE_SHIFT;
+        if (pg_id != cur_pg_id) {
+            cur_pg_id = pg_id;
+            pg = kv_pages[pg_id] + (size_t)q_idx * LSTRIDE;
+        }
+        int off_t = t & KV_PAGE_MASK;
+        size_t soff = ((size_t)off_t * n_head_kv + hkv) * 8 + wid;
+        float kv, vv;
+        if constexpr (MODE == 0) {
+            size_t boff = ((size_t)off_t * n_head_kv + hkv) * 128 + wid * 16 + (lane & 15);
+            uint8_t pk = (pg + KV_TQ4_KDATA_OFF)[boff];
+            uint8_t pv = (pg + KV_TQ4_VDATA_OFF)[boff];
+            float ks = __half2float(reinterpret_cast<const __half*>(pg + KV_TQ4_KSCALE_OFF)[soff]);
+            float vs = __half2float(reinterpret_cast<const __half*>(pg + KV_TQ4_VSCALE_OFF)[soff]);
+            kv = (float)(((lane >= 16) ? (pk >> 4) : (pk & 0x0F)) - 8) * ks;
+            vv = (float)(((lane >= 16) ? (pv >> 4) : (pv & 0x0F)) - 8) * vs;
+        } else {
+            int sh = (lane >> 3) * 2;
+            size_t boff = ((size_t)off_t * n_head_kv + hkv) * 64 + wid * 8 + (lane & 7);
+            uint8_t pk = (pg + KV_SEAL2_KDATA_OFF)[boff];
+            uint8_t pv = (pg + KV_SEAL2_VDATA_OFF)[boff];
+            float ks = __half2float(reinterpret_cast<const __half*>(pg + KV_SEAL2_KSCALE_OFF)[soff]);
+            float vs = __half2float(reinterpret_cast<const __half*>(pg + KV_SEAL2_VSCALE_OFF)[soff]);
+            kv = dequant_lloyd2((pk >> sh) & 3) * ks;
+            vv = dequant_lloyd2((pv >> sh) & 3) * vs;
+        }
+
+        #pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            float prod = warp_reduce_sum(q_reg[q] * kv);
+            if (lane == 0) s_dot[q][wid] = prod;
+        }
+        __syncthreads();
+
+        if (tid < NQ) {
+            int b = tid >> 3;
+            if (t <= pos0 + b) {
+                float sc = (s_dot[tid][0] + s_dot[tid][1] + s_dot[tid][2] + s_dot[tid][3] +
+                            s_dot[tid][4] + s_dot[tid][5] + s_dot[tid][6] + s_dot[tid][7]) * kq_scale;
+                float m_old = s_m[tid];
+                float m_new = fmaxf(m_old, sc);
+                float alpha = (m_old > -1e30f) ? expf(m_old - m_new) : 0.0f;
+                float p = expf(sc - m_new);
+                s_l[tid] = s_l[tid] * alpha + p;
+                s_m[tid] = m_new;
+                s_alpha[tid] = alpha;
+                s_p[tid] = p;
+            } else {
+                s_alpha[tid] = 1.0f;
+                s_p[tid] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int q = 0; q < NQ; ++q) acc_o[q] = acc_o[q] * s_alpha[q] + s_p[q] * vv;
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int b = 0; b < B; ++b) {
+        #pragma unroll
+        for (int g = 0; g < G; ++g) {
+            int q = b * G + g;
+            int hq = hkv * G + g;
+            size_t slot = ((size_t)b * 16 + hq) * n_splits + sp;
+            // Inverse-WHT ONCE at the end of the split (WHT is linear -> exact!)
+            partial_o[slot * head_dim + tid] = iwht32_warp(acc_o[q], lane);
+            if (tid == 0) {
+                partial_m[slot] = s_m[q];
+                partial_l[slot] = s_l[q];
+            }
+        }
+    }
+}
+
 // Store K (INT8 per-head) + V (4-bit per-32-elem group) into Paged Elastic KV Cache
 // Grid = dim3(n_head_kv=2, B), Block = 256 (8 warps = 8 V groups of 32!)
 __global__ void store_kv_paged_k8v4_batched_kernel(

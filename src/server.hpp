@@ -680,6 +680,8 @@ inline bool read_http_request(int cfd, std::string& method, std::string& path, s
 
 inline void run_server(Qwen4Engine& engine, const BPETokenizer& tok,
                        const std::string& host, int port, bool default_thinking, int mtp_k) {
+    engine.init_json_bitmask(tok);
+
     int srv_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (srv_fd < 0) { perror("socket"); exit(1); }
     int opt = 1;
@@ -744,6 +746,11 @@ inline void run_server(Qwen4Engine& engine, const BPETokenizer& tok,
             bool stream  = req.boolean("stream", false);
             bool include_usage = true;
             if (const auto* so = req.get("stream_options")) include_usage = so->boolean("include_usage", true);
+            bool json_mode = false;
+            if (const auto* rf = req.get("response_format")) {
+                std::string rft = rf->str("type");
+                if (rft == "json_object" || rft == "json_schema") json_mode = true;
+            }
 
             std::vector<std::string> stop_seqs;
             if (const auto* st = req.get("stop")) {
@@ -923,7 +930,14 @@ inline void run_server(Qwen4Engine& engine, const BPETokenizer& tok,
                 return true;
             };
 
-            int32_t cur_tok = sample_logits_vec(logits, engine.cfg.n_vocab, temp, top_k, top_p, rng);
+            std::vector<float> logits_copy;
+            const float* sample_ptr = logits;
+            if (json_mode && !in_think && logits) {
+                logits_copy.assign(logits, logits + engine.cfg.n_vocab);
+                engine.mask_logits_for_json_start(logits_copy.data());
+                sample_ptr = logits_copy.data();
+            }
+            int32_t cur_tok = sample_logits_vec(sample_ptr, engine.cfg.n_vocab, temp, top_k, top_p, rng);
             bool keep_going = emit_tok(cur_tok);
             std::vector<int32_t> batch_out;
             while (keep_going) {
@@ -948,6 +962,11 @@ inline void run_server(Qwen4Engine& engine, const BPETokenizer& tok,
                     new_pf, ids.size(), reused_toks, new_pf / std::max(ps, 1e-6),
                     gen_count, gen_count / std::max(ds, 1e-6), parsed_tools.size(),
                     engine.expert_cache.hit_rate(), engine.mtp_accept_rate());
+            fprintf(stderr, "[Perf] gdn_graph=ON qsa_graph=ON l2_hints=%s kv=%s gpu_lru=%s sparse_qsa=%s reuse=%s reused=%d prefilled=%d gen=%d json=%s prefill=%.3fs decode=%.3fs\n",
+                    engine.l2_hints_enabled ? "ON" : "OFF", engine.kv_fmt_name(),
+                    engine.gpu_lru_mode ? "ON" : "OFF", engine.sparse_qsa ? "ON" : "OFF",
+                    engine.last_reuse_mode.c_str(), reused_toks, new_pf, gen_count,
+                    json_mode ? "ON" : "OFF", ps, ds);
             static int req_cnt = 0;
             if (++req_cnt % 4 == 0) engine.expert_cache.save_profile();
 

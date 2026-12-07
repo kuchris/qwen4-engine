@@ -28,7 +28,9 @@ int main(int argc, char** argv) {
     std::string dflash2_dir = "";
     int dflash2_block = 8;
     int dflash2_offset = 1;
-    bool kv_k8v4 = true;
+    std::string kv_mode = "k8v4";
+    bool use_gpu_lru = false;
+    bool use_sparse_qsa = false;
     bool thinking = false;
     bool interactive = false;
     bool serve = false;
@@ -49,7 +51,9 @@ int main(int argc, char** argv) {
         else if (a == "--dflash2" && i + 1 < argc) dflash2_dir = argv[++i];
         else if (a == "--dflash2-block" && i + 1 < argc) dflash2_block = std::atoi(argv[++i]);
         else if (a == "--dflash2-offset" && i + 1 < argc) dflash2_offset = std::atoi(argv[++i]);
-        else if (a == "--kv" && i + 1 < argc) { std::string km = argv[++i]; kv_k8v4 = (km != "int8"); }
+        else if (a == "--kv" && i + 1 < argc) kv_mode = argv[++i];
+        else if (a == "--gpu-lru") use_gpu_lru = true;
+        else if (a == "--sparse-qsa") use_sparse_qsa = true;
         else if (a == "--think") thinking = true;
         else if (a == "-i" || a == "--interactive") interactive = true;
         else if (a == "--serve") serve = true;
@@ -69,7 +73,7 @@ int main(int argc, char** argv) {
     tok.init(gguf);
 
     Qwen4Engine engine;
-    engine.init(gguf, max_ctx, cache_mb, 24, dflash2_dir, dflash2_block, dflash2_offset, kv_k8v4);
+    engine.init(gguf, max_ctx, cache_mb, 24, dflash2_dir, dflash2_block, dflash2_offset, kv_mode, use_gpu_lru, use_sparse_qsa);
     engine.profile_steps = do_profile;
     auto t_load = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (engine.dflash.loaded) {

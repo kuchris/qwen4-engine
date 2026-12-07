@@ -337,7 +337,7 @@ textarea#input::placeholder { color: var(--muted); }
   <div class="side-foot">
     <div class="ctx-row">
       <span>Context Window</span>
-      <span id="ctxText">0 / 256K</span>
+      <span id="ctxText">0 / 512K</span>
     </div>
     <div class="ctx-bar"><div class="ctx-fill" id="ctxFill"></div></div>
     <div class="ctx-row" style="margin-top:2px;">
@@ -354,7 +354,7 @@ textarea#input::placeholder { color: var(--muted); }
       <div class="brand">
         <span class="dot"></span>
         <span>Qwen4-35B-A3B</span>
-        <span class="badge">v1.2 · 256K k8v4</span>
+        <span class="badge">v1.3 · 512K tq4</span>
       </div>
     </div>
     <div class="hdr-right">
@@ -405,7 +405,7 @@ textarea#input::placeholder { color: var(--muted); }
 </div>
 
 <script>
-const CTX_LIMIT = 262144;
+const CTX_LIMIT = 524288;
 const STORE_KEY = 'qwen4_studio_v1';
 
 const sidebarEl = document.getElementById('sidebar');
@@ -621,7 +621,7 @@ window.copyCode = function(btn) {
 
 function updateCtxBar(tokens) {
   const pct = Math.min(100, (tokens / CTX_LIMIT) * 100);
-  ctxText.textContent = (tokens >= 1000 ? (tokens / 1000).toFixed(1) + 'K' : tokens) + ' / 256K';
+  ctxText.textContent = (tokens >= 1000 ? (tokens / 1000).toFixed(1) + 'K' : tokens) + ' / 512K';
   ctxFill.style.width = pct.toFixed(1) + '%';
 }
 
@@ -655,7 +655,7 @@ function renderEmpty() {
     <div class="empty">
       <div class="empty-logo">Q4</div>
       <h2>Qwen4-35B-A3B Local Studio</h2>
-      <p>Custom C++20 / CUDA + AVX-VNNI engine running on RTX 4080 12GB with Elastic k8v4 256K KV Cache, 3,100+ tok/s prefill, and DFlash2 speculative decoding.</p>
+      <p>Custom C++20 / CUDA + AVX-VNNI engine running on RTX 4080 12GB with Elastic WHT-rotated tq4 512K KV Cache, L2 Persistence, Multi-Session KV Parking, and DFlash2 speculative decoding.</p>
       <div class="prompt-grid">
         <button class="prompt-card" data-q="Explain concisely how MoE expert caching, DFlash2 speculative decoding, and k8v4 Elastic KV enable fast 35B inference on a 12GB GPU.">
           <strong>Engine Architecture</strong>

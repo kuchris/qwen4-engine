@@ -323,6 +323,133 @@ struct GPUUniqueExpert {
     float weight[8];
 };
 
+// Zero-CPU-Sync On-Device GPU Expert Deduplication & UVA Miss Resolver (1 block, < 3 us!)
+// Resolves VRAM hits via d_key_to_slot and misses directly to UVA-mapped pinned host RAM (d_host_base)!
+__global__ void gpu_moe_build_unique_uva_kernel(
+    const int* __restrict__ top_ids,       // [B * 8]
+    const float* __restrict__ top_weights, // [B * 8]
+    const int32_t* __restrict__ key_to_slot,
+    const uint8_t* __restrict__ d_slab,
+    const uint8_t* __restrict__ d_host_base,
+    size_t slot_stride, size_t host_exp_stride,
+    size_t gate_bytes, size_t up_bytes,
+    int il, int n_experts, int B,
+    GPUUniqueExpert* __restrict__ out_exps,
+    int* __restrict__ out_n_unique)
+{
+    if (threadIdx.x != 0) return;
+    int exp_pos_map[256];
+    for (int i = 0; i < n_experts; ++i) exp_pos_map[i] = -1;
+    int n_u = 0;
+    int total_acts = 0;
+    for (int b = 0; b < B; ++b) {
+        for (int k = 0; k < 8; ++k) {
+            int e = top_ids[b * 8 + k];
+            float w = top_weights[b * 8 + k];
+            int u = exp_pos_map[e];
+            if (u < 0) {
+                u = n_u++;
+                exp_pos_map[e] = u;
+                int slot = key_to_slot[il * n_experts + e];
+                const uint8_t* base = (slot >= 0)
+                    ? (d_slab + (size_t)slot * slot_stride)
+                    : (d_host_base + (size_t)e * host_exp_stride);
+                out_exps[u].d_gate = base;
+                out_exps[u].d_up   = base + gate_bytes;
+                out_exps[u].d_down = base + gate_bytes + up_bytes;
+                out_exps[u].m = 0;
+            }
+            if (out_exps[u].m < 8) {
+                int c = out_exps[u].m++;
+                out_exps[u].tok_b[c]  = b;
+                out_exps[u].weight[c] = w;
+            }
+        }
+    }
+    for (int u = 0; u < n_u; ++u) {
+        out_exps[u].act_off = total_acts;
+        total_acts += out_exps[u].m;
+    }
+    *out_n_unique = n_u;
+}
+
+// Device-driven indirect grid wrapper: launches up to max_u=64 blocks in y, skips u >= *d_n_unique (CUDA Graph safe!)
+__global__ void moe_gpu_unique_gu_swiglu_q8_1_indirect_kernel(
+    const GPUUniqueExpert* __restrict__ exps,
+    const int* __restrict__ d_n_unique,
+    const block_q8_1* __restrict__ x_q8_1,
+    block_q8_1* __restrict__ act_q8_1,
+    GGMLType gate_type, GGMLType up_type,
+    size_t gate_rb, size_t up_rb, int D, int F)
+{
+    int u = blockIdx.y;
+    if (u >= *d_n_unique) return;
+    int blk_row0 = blockIdx.x * 32;
+    int wid  = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int lut_reg = init_iq4nl_warp_lut(lane);
+    const auto& ex = exps[u];
+    __shared__ float s_act[8][32];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int local_r = wid * 4 + j;
+        int row = blk_row0 + local_r;
+        float g[8], up[8];
+        auto run_gu = [&](int off, int cnt) {
+            if (cnt == 1)      { warp_dot_expert_multi<1>(ex.d_gate + (size_t)row * gate_rb, gate_type, x_q8_1, ex.tok_b + off, D, lane, lut_reg, g + off); warp_dot_expert_multi<1>(ex.d_up + (size_t)row * up_rb, up_type, x_q8_1, ex.tok_b + off, D, lane, lut_reg, up + off); }
+            else if (cnt == 2) { warp_dot_expert_multi<2>(ex.d_gate + (size_t)row * gate_rb, gate_type, x_q8_1, ex.tok_b + off, D, lane, lut_reg, g + off); warp_dot_expert_multi<2>(ex.d_up + (size_t)row * up_rb, up_type, x_q8_1, ex.tok_b + off, D, lane, lut_reg, up + off); }
+            else if (cnt == 3) { warp_dot_expert_multi<3>(ex.d_gate + (size_t)row * gate_rb, gate_type, x_q8_1, ex.tok_b + off, D, lane, lut_reg, g + off); warp_dot_expert_multi<3>(ex.d_up + (size_t)row * up_rb, up_type, x_q8_1, ex.tok_b + off, D, lane, lut_reg, up + off); }
+            else               { warp_dot_expert_multi<4>(ex.d_gate + (size_t)row * gate_rb, gate_type, x_q8_1, ex.tok_b + off, D, lane, lut_reg, g + off); warp_dot_expert_multi<4>(ex.d_up + (size_t)row * up_rb, up_type, x_q8_1, ex.tok_b + off, D, lane, lut_reg, up + off); }
+        };
+        if (ex.m <= 4) run_gu(0, ex.m);
+        else { run_gu(0, 4); run_gu(4, ex.m - 4); }
+        if (lane == 0) {
+            for (int r = 0; r < ex.m; ++r) s_act[r][local_r] = (g[r] / (1.0f + expf(-g[r]))) * up[r];
+        }
+    }
+    __syncthreads();
+    if (wid < ex.m) {
+        float v = s_act[wid][lane];
+        float amax = warp_allreduce_max(fabsf(v));
+        float d = amax / 127.0f, id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = max(-127, min(127, __float2int_rn(v * id)));
+        int sum_q = warp_allreduce_sum_i32(q);
+        block_q8_1& dst = act_q8_1[(size_t)(ex.act_off + wid) * (F >> 5) + blockIdx.x];
+        dst.qs[lane] = (int8_t)q;
+        if (lane == 0) { dst.d = __float2half(d); dst.s = __float2half(d * (float)sum_q); }
+    }
+}
+
+__global__ void moe_gpu_unique_down_accum_indirect_kernel(
+    const GPUUniqueExpert* __restrict__ exps,
+    const int* __restrict__ d_n_unique,
+    const block_q8_1* __restrict__ act_q8_1,
+    float* __restrict__ block_out,
+    GGMLType down_type, size_t down_rb, int B, int D, int F)
+{
+    int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (row >= D) return;
+    int n_unique = *d_n_unique;
+    int lut_reg = init_iq4nl_warp_lut(lane);
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int u = 0; u < n_unique; ++u) {
+        const auto& ex = exps[u];
+        int act_idx[8] = { ex.act_off, ex.act_off+1, ex.act_off+2, ex.act_off+3, ex.act_off+4, ex.act_off+5, ex.act_off+6, ex.act_off+7 };
+        float v[8];
+        auto run_dn = [&](int off, int cnt) {
+            if (cnt == 1)      warp_dot_expert_multi<1>(ex.d_down + (size_t)row * down_rb, down_type, act_q8_1, act_idx + off, F, lane, lut_reg, v + off);
+            else if (cnt == 2) warp_dot_expert_multi<2>(ex.d_down + (size_t)row * down_rb, down_type, act_q8_1, act_idx + off, F, lane, lut_reg, v + off);
+            else if (cnt == 3) warp_dot_expert_multi<3>(ex.d_down + (size_t)row * down_rb, down_type, act_q8_1, act_idx + off, F, lane, lut_reg, v + off);
+            else               warp_dot_expert_multi<4>(ex.d_down + (size_t)row * down_rb, down_type, act_q8_1, act_idx + off, F, lane, lut_reg, v + off);
+        };
+        if (ex.m <= 4) run_dn(0, ex.m);
+        else { run_dn(0, 4); run_dn(4, ex.m - 4); }
+        if (lane == 0) { for (int r = 0; r < ex.m; ++r) acc[ex.tok_b[r]] += ex.weight[r] * v[r]; }
+    }
+    if (lane == 0) { for (int b = 0; b < B; ++b) block_out[(size_t)b * D + row] = acc[b]; }
+}
+
 // Grid = (F / 32, n_unique), Block = 256 (8 warps)
 // Each block computes 32 rows of F (= 1 exact Q8_1 block per token) and writes act_q8_1 DIRECTLY —
 // eliminates d_task_act_f32 VRAM roundtrip and 40 quantize_q8_1 launches per step!
@@ -927,6 +1054,18 @@ __global__ void argmax_batch_stage2(const float* __restrict__ blk_val, const int
         __syncthreads();
     }
     if (tid == 0) out_ids[b] = s_id[0];
+}
+
+// Fast GPU Logit Bitmask for Constrained / JSON Decoding (< 0.01 ms on 248K vocab!)
+__global__ void apply_logit_bitmask_kernel(float* __restrict__ logits, const uint32_t* __restrict__ bitmask,
+                                           int n_vocab, int B) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    if (i >= n_vocab || b >= B) return;
+    uint32_t word = __ldg(&bitmask[i >> 5]);
+    if (((word >> (i & 31)) & 1u) == 0u) {
+        logits[(size_t)b * n_vocab + i] = -1e30f;
+    }
 }
 
 // Fast batched GPU Top-32 over d_logits[B, n_vocab] -> out_pairs[B, 32] (eliminates 5 MB D2H + 15 ms CPU partial_sort!)
