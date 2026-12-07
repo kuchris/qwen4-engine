@@ -742,8 +742,8 @@ inline void run_server(Qwen4Engine& engine, const BPETokenizer& tok,
             float top_p  = (float)req.num("top_p", 0.95);
             int top_k    = (int)req.num("top_k", 20);
             bool stream  = req.boolean("stream", false);
-            bool include_usage = false;
-            if (const auto* so = req.get("stream_options")) include_usage = so->boolean("include_usage", false);
+            bool include_usage = true;
+            if (const auto* so = req.get("stream_options")) include_usage = so->boolean("include_usage", true);
 
             std::vector<std::string> stop_seqs;
             if (const auto* st = req.get("stop")) {
@@ -959,8 +959,10 @@ inline void run_server(Qwen4Engine& engine, const BPETokenizer& tok,
             if (stream) {
                 send_all(cfd, "data: {\"id\":\"chatcmpl-local\",\"object\":\"chat.completion.chunk\",\"model\":\"Qwen4-35B-A3B\","
                               "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish_reason + "\"}]}\n\n");
-                send_all(cfd, "data: {\"id\":\"chatcmpl-local\",\"object\":\"chat.completion.chunk\",\"model\":\"Qwen4-35B-A3B\","
-                              "\"choices\":[],\"usage\":" + usage_json + "}\n\n");
+                if (include_usage) {
+                    send_all(cfd, "data: {\"id\":\"chatcmpl-local\",\"object\":\"chat.completion.chunk\",\"model\":\"Qwen4-35B-A3B\","
+                                  "\"choices\":[],\"usage\":" + usage_json + "}\n\n");
+                }
                 send_all(cfd, "data: [DONE]\n\n");
             } else {
                 std::string msg = "{\"role\":\"assistant\",\"content\":\"" + json_escape(full_content) + "\"";
