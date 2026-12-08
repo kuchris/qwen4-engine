@@ -120,6 +120,75 @@ public:
 
     GPUTensor hc_head_norm, hc_head_down, hc_head_up, output_w;
 
+    // Optional lm_head Rank-R LoRA (e.g. LPFchan Global Multilingual Fix v3.1, ~17.67 MB VRAM, ~42 us/step!)
+    __half* d_lora_a = nullptr; // [R, D]
+    __half* d_lora_b = nullptr; // [V, R]
+    float*  d_lora_z = nullptr; // [8, R]
+    int     lora_rank = 0;
+    float   lora_scale = 0.0f;
+
+    void load_lm_head_lora(const std::string& path, float user_scale = 1.0f) {
+        if (path.empty()) return;
+        GGUFFile lf;
+        lf.load({path});
+        const auto& ta = lf.get("output.weight.lora_a");
+        const auto& tb = lf.get("output.weight.lora_b");
+        int D = (int)ta.dims[0];
+        int R = (int)ta.dims[1];
+        int R2 = (int)tb.dims[0];
+        int V = (int)tb.dims[1];
+        if (D != cfg.n_embd || V != cfg.n_vocab || R != R2 || R <= 0 || R > 64) {
+            throw std::runtime_error("Incompatible lm_head LoRA dimensions");
+        }
+        auto to_f16_vec = [](const auto& t, size_t n) -> std::vector<__half> {
+            std::vector<__half> out(n);
+            if (t.type == GGMLType::F16) {
+                std::memcpy(out.data(), t.data, n * sizeof(__half));
+            } else if (t.type == GGMLType::F32) {
+                const float* p = reinterpret_cast<const float*>(t.data);
+                for (size_t i = 0; i < n; ++i) out[i] = __float2half(p[i]);
+            } else if (t.type == GGMLType::BF16) {
+                const uint16_t* p = reinterpret_cast<const uint16_t*>(t.data);
+                for (size_t i = 0; i < n; ++i) {
+                    uint32_t u = (uint32_t)p[i] << 16;
+                    float fv = 0.0f;
+                    std::memcpy(&fv, &u, 4);
+                    out[i] = __float2half(fv);
+                }
+            } else {
+                throw std::runtime_error("Unsupported LoRA tensor dtype (expected F16/F32/BF16)");
+            }
+            return out;
+        };
+        auto ha = to_f16_vec(ta, (size_t)R * D);
+        auto hb = to_f16_vec(tb, (size_t)V * R);
+        auto alloc_lora = [&](size_t bytes) -> void* {
+            void* p = nullptr;
+            CUDA_CHECK(cudaMalloc(&p, bytes));
+            gpu_allocs.push_back(p);
+            return p;
+        };
+        d_lora_a = (__half*)alloc_lora(ha.size() * sizeof(__half));
+        d_lora_b = (__half*)alloc_lora(hb.size() * sizeof(__half));
+        d_lora_z = (float*)alloc_lora((size_t)8 * R * sizeof(float));
+        CUDA_CHECK(cudaMemcpy(d_lora_a, ha.data(), ha.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_lora_b, hb.data(), hb.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        float alpha = (lf.cfg.lora_alpha > 0.0f) ? lf.cfg.lora_alpha : (float)R;
+        lora_rank = R;
+        lora_scale = user_scale * (alpha / (float)R);
+        double mb = (double)(ha.size() + hb.size()) * 2.0 / (1024.0 * 1024.0);
+        fprintf(stderr, "[LoRA] Loaded lm_head adapter %s (rank=%d, alpha=%.1f, scale=%.2f, %.2f MB VRAM)\n",
+                path.c_str(), R, alpha, lora_scale, mb);
+    }
+
+    inline void apply_lm_head_lora(const float* d_h, float* d_out_logits, int B) {
+        if (!d_lora_a || !d_lora_b || lora_rank <= 0) return;
+        lm_head_lora_a_kernel<<<dim3(lora_rank, B), 256, 0, compute_stream>>>(
+            d_lora_a, d_h, d_lora_z, lora_rank, cfg.n_embd, B);
+        lm_head_lora_b_add_kernel<<<(cfg.n_vocab + 255) / 256, 256, 0, compute_stream>>>(
+            d_lora_b, d_lora_z, d_out_logits, lora_scale, cfg.n_vocab, lora_rank, B);
+    }
+
     const uint8_t* h_ple_table = nullptr;
     size_t ple_row_bytes = 0;
     const uint8_t* h_tok_embd = nullptr;
@@ -1050,7 +1119,8 @@ public:
         auto tp0 = std::chrono::steady_clock::now();
         dflash.draft_block(cublas, compute_stream, cur_tok, pos0, anchor_emb,
                            (const uint8_t*)output_w.d_ptr, d_dyn_draft_rows, n_dyn_draft_vocab, verify_toks,
-                           temp, top_p, &rng, q_probs, q_ids, q_dist, draft_conf);
+                           temp, top_p, &rng, q_probs, q_ids, q_dist, draft_conf,
+                           d_lora_a, d_lora_b, d_lora_z, lora_rank, lora_scale);
         auto tp1 = std::chrono::steady_clock::now();
 
         // 2. Dynamic Cache-Aware 12GB MoE Cost Curve:
@@ -1870,6 +1940,7 @@ private:
         hc_collapse_batched_kernel<<<dim3(D / 256, 1), 256, 0, compute_stream>>>(d_xn, d_hc_gate, d_cur, 1, D, hc);
 
         launch_gemv(output_w.d_ptr, output_w.type, d_cur, d_logits, cfg.n_vocab, D, 1.0f, false, compute_stream, d_xq_scratch, false, output_w.is_soa);
+        apply_lm_head_lora(d_cur, d_logits, 1);
         CUDA_CHECK(cudaMemcpyAsync(h_logits, d_logits, cfg.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, compute_stream));
         CUDA_CHECK(cudaStreamSynchronize(compute_stream));
         return h_logits;
@@ -2057,6 +2128,7 @@ private:
             hc_collapse_batched_kernel<<<dim3(D / 256, 1), 256, 0, compute_stream>>>(d_xn, d_hc_gate, d_cur, 1, D, hc);
 
             launch_gemv(output_w.d_ptr, output_w.type, d_cur, d_logits, cfg.n_vocab, D, 1.0f, false, compute_stream, d_xq_scratch, false, output_w.is_soa);
+            apply_lm_head_lora(d_cur, d_logits, 1);
             CUDA_CHECK(cudaMemcpyAsync(h_logits, d_logits, cfg.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, compute_stream));
             CUDA_CHECK(cudaStreamSynchronize(compute_stream));
             return h_logits;
@@ -2070,6 +2142,7 @@ private:
             hc_collapse_batched_kernel<<<dim3(D / 256, B), 256, 0, compute_stream>>>(d_xn, d_hc_gate, d_cur, B, D, hc);
 
             mm(output_w, d_cur, d_logits, B, cfg.n_vocab, D, 1.0f, false);
+            apply_lm_head_lora(d_cur, d_logits, B);
             if (n_logits_mode <= -100) {
                 // Fast Batched GPU Top-32: copies 1.3 KB instead of 5 MB + eliminates 15 ms CPU partial_sort!
                 topk32_batch_stage1<<<dim3(TOPK_GRID, B), 256, 0, compute_stream>>>(d_logits, cfg.n_vocab, d_topk_s1);

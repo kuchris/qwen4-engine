@@ -1068,6 +1068,70 @@ __global__ void apply_logit_bitmask_kernel(float* __restrict__ logits, const uin
     }
 }
 
+// Fast Rank-R lm_head LoRA Step 1: z[b, r] = dot(A[r, 0..D-1], x[b, 0..D-1])
+// Grid: (R, B), Block: 256 (8 warps) -> < 5 us!
+__global__ void lm_head_lora_a_kernel(
+    const __half* __restrict__ A, // [R, D]
+    const float* __restrict__ x,  // [B, D]
+    float* __restrict__ z,        // [B, R]
+    int R, int D, int B)
+{
+    int r = blockIdx.x;
+    int b = blockIdx.y;
+    if (r >= R || b >= B) return;
+    int tid = threadIdx.x;
+    const __half* a_row = A + (size_t)r * D;
+    const float*  x_row = x + (size_t)b * D;
+    float sum = 0.0f;
+    for (int i = tid; i < D; i += 256) {
+        sum += __half2float(__ldg(&a_row[i])) * x_row[i];
+    }
+    __shared__ float smem[8];
+    int lane = tid & 31, wid = tid >> 5;
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffff, sum, off);
+    if (lane == 0) smem[wid] = sum;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? smem[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffff, v, off);
+        if (lane == 0) z[b * R + r] = v;
+    }
+}
+
+// Fast Rank-R lm_head LoRA Step 2: logits[b, v] += scale * dot(B_w[v, 0..R-1], z[b, 0..R-1])
+// Single pass over B_w across all B <= 8 tokens -> reads 17.5 MB ONCE (~42 us for ALL 8 tokens!)
+__global__ void lm_head_lora_b_add_kernel(
+    const __half* __restrict__ B_w, // [V, R]
+    const float* __restrict__ z,    // [B, R]
+    float* __restrict__ logits,     // [B, V]
+    float scale, int V, int R, int B)
+{
+    __shared__ float sz[8][64];
+    int tid = threadIdx.x;
+    int tot_z = B * R;
+    for (int i = tid; i < tot_z; i += 256) {
+        sz[i / R][i % R] = z[i] * scale;
+    }
+    __syncthreads();
+
+    int v = blockIdx.x * 256 + tid;
+    if (v >= V) return;
+    const __half* b_row = B_w + (size_t)v * R;
+    float acc[8];
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) acc[b] = 0.0f;
+    for (int r = 0; r < R; ++r) {
+        float bv = __half2float(__ldg(&b_row[r]));
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            if (b < B) acc[b] += bv * sz[b][r];
+        }
+    }
+    for (int b = 0; b < B; ++b) {
+        logits[(size_t)b * V + v] += acc[b];
+    }
+}
+
 // Fast batched GPU Top-32 over d_logits[B, n_vocab] -> out_pairs[B, 32] (eliminates 5 MB D2H + 15 ms CPU partial_sort!)
 struct TopKPair {
     float val;

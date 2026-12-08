@@ -158,6 +158,7 @@ struct Qwen4Config {
     std::vector<uint64_t> ple_head_vocab_sizes;
 
     // Tokenizer IDs
+    float lora_alpha = 0.0f;
     int eos_token_id = 248046;
     int pad_token_id = 248044;
 
@@ -339,6 +340,7 @@ private:
             else if (k == "qwen4exp.embedding_length_per_layer_input") cfg.ple_head_dim = (int)r.read_int(vt);
             else if (k == "tokenizer.ggml.eos_token_id") cfg.eos_token_id = (int)r.read_int(vt);
             else if (k == "tokenizer.ggml.padding_token_id") cfg.pad_token_id = (int)r.read_int(vt);
+            else if (k == "adapter.lora.alpha") cfg.lora_alpha = r.read_f32(vt);
             else if (k == "qwen4exp.attention.recurrent_layers" && vt == 9) {
                 uint32_t et = r.read<uint32_t>();
                 uint64_t cnt = r.read<uint64_t>();

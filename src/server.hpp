@@ -962,8 +962,9 @@ inline void run_server(Qwen4Engine& engine, const BPETokenizer& tok,
                     new_pf, ids.size(), reused_toks, new_pf / std::max(ps, 1e-6),
                     gen_count, gen_count / std::max(ds, 1e-6), parsed_tools.size(),
                     engine.expert_cache.hit_rate(), engine.mtp_accept_rate());
-            fprintf(stderr, "[Perf] gdn_graph=ON qsa_graph=ON l2_hints=%s kv=%s gpu_lru=%s sparse_qsa=%s reuse=%s reused=%d prefilled=%d gen=%d json=%s prefill=%.3fs decode=%.3fs\n",
+            fprintf(stderr, "[Perf] gdn_graph=ON qsa_graph=ON l2_hints=%s kv=%s lora=%s gpu_lru=%s sparse_qsa=%s reuse=%s reused=%d prefilled=%d gen=%d json=%s prefill=%.3fs decode=%.3fs\n",
                     engine.l2_hints_enabled ? "ON" : "OFF", engine.kv_fmt_name(),
+                    engine.lora_rank > 0 ? "ON" : "OFF",
                     engine.gpu_lru_mode ? "ON" : "OFF", engine.sparse_qsa ? "ON" : "OFF",
                     engine.last_reuse_mode.c_str(), reused_toks, new_pf, gen_count,
                     json_mode ? "ON" : "OFF", ps, ds);

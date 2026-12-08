@@ -18,7 +18,7 @@ Zero `llama.cpp` dependencies. Every GGUF loader, BPE tokenizer, quantization ke
 - **DFlash2 Block-8 Speculative Decoding** (`Q8_0` SoA GPU + FR-Spec 131K bilingual draft head)
 - **L2 Cache Persistence Window (24 MB)** + **29-Layer GDN & 10-Layer QSA Pre-Attention CUDA Graphs**
 - **Multi-Session Host-RAM KV + Recurrent State Parking** (`MAX_PARKED_SESSIONS = 4`): switch between WebUI tabs and coding agents without evicting prefix cache (`reuse=park`, **6.2× faster TTFT**)
-- **OpenAI-Compatible HTTP/SSE Server + Built-in Local Studio WebUI**: supports streaming `usage` + `prompt_tokens_details.cached_tokens`, Qwen4 tool calling, `reasoning_effort`, and GPU logit bitmask `response_format: {"type": "json_object"}`
+- **OpenAI-Compatible HTTP/SSE Server + Built-in Local Studio WebUI**: supports streaming `usage` + `prompt_tokens_details.cached_tokens`, Qwen4 tool calling, `reasoning_effort`, GPU logit bitmask `response_format: {"type": "json_object"}`, and native `lm_head` GGUF LoRA adapters (`--lora`, e.g. `LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA` Global v3.1 fused into both main `output.weight` and DFlash2 draft head at ~42 µs/step)
 
 ---
 
@@ -109,6 +109,8 @@ python3 scripts/perf_lint.py
 | `--dflash2-block <N>` | `8` | DFlash2 speculative draft block size (`2..8`) |
 | `--ctx <N>` | `16384` | Maximum context window (e.g. `262144`, `524288`, `1048576`) |
 | `--kv <fmt>` | `k8v4` | KV cache format: `int8`, `k8v4`, `tq4` (WHT 4.5-bit), `seal2` (WHT 2.5-bit) |
+| `--lora <gguf>` | `""` | Optional `output.weight` GGUF LoRA adapter (e.g. Global Multilingual Fix v3.1) |
+| `--lora-scale <f>` | `1.0` | Scaling multiplier for `--lora` adapter |
 | `--cache-mb <MB>` | `6200` | GPU VRAM budget for the elastic ExpertCache + Paged KV slab |
 | `--gpu-lru` | `false` | Opt-in zero-CPU-sync GPU UVA expert lookup (for high-VRAM / UMA rigs) |
 | `--sparse-qsa` | `false` | Opt-in strided sparse QSA attention beyond 16K tokens |

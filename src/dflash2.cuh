@@ -487,7 +487,10 @@ __global__ void dflash_top16_q6_k_stage1_kernel(
     const int32_t* __restrict__ draft_rows, // [n_vocab] (or nullptr for identity 0..n_vocab-1)
     const block_q8_1* __restrict__ Xq,      // [S, 2048/32 = 64]
     CandPair* __restrict__ blk_out,         // [S, DF_TOPK_GRID, 16]
-    int n_vocab, int S
+    int n_vocab, int S,
+    const __half* __restrict__ d_lora_b = nullptr, // [V, R] optional lm_head LoRA B
+    const float* __restrict__ d_lora_z = nullptr,  // [S, R] optional A @ h
+    int lora_rank = 0, float lora_scale = 0.0f
 ) {
     // Shared memory: per-warp top-16 per slot would be too big; instead, each warp computes
     // 1 row at a time and updates a block-level per-slot top-16? Better: 8 warps compute 8 rows,
@@ -501,6 +504,14 @@ __global__ void dflash_top16_q6_k_stage1_kernel(
 
     __shared__ float s_vals[DF_MAX_BLOCK][8];
     __shared__ int32_t s_ids[DF_MAX_BLOCK][8];
+    __shared__ float s_lora_z[DF_MAX_BLOCK][64];
+    if (d_lora_b && d_lora_z && lora_rank > 0 && lora_rank <= 64) {
+        int tot_z = S * lora_rank;
+        for (int i = tid; i < tot_z; i += 256) {
+            s_lora_z[i / lora_rank][i % lora_rank] = d_lora_z[i] * lora_scale;
+        }
+    }
+    __syncthreads();
 
     // Threads 0..S-1 maintain exact top-16 in registers for slot = tid
     float top_v[DF_SEL_TOPK];
@@ -554,6 +565,16 @@ __global__ void dflash_top16_q6_k_stage1_kernel(
                             int x4 = __ldg(reinterpret_cast<const int*>(xq.qs + off));
                             acc[s] += ds * __half2float(__ldg(&xq.d)) * (float)__dp4a(w4, x4, 0);
                         }
+                    }
+                }
+            }
+            if (d_lora_b && lora_rank > 0 && lora_rank <= 64) {
+                const __half* brow = d_lora_b + (size_t)real_row * lora_rank;
+                for (int rr = lane; rr < lora_rank; rr += 32) {
+                    float bv = __half2float(__ldg(&brow[rr]));
+                    #pragma unroll
+                    for (int s = 0; s < DF_MAX_BLOCK; ++s) {
+                        if (s < S) acc[s] += bv * s_lora_z[s][rr];
                     }
                 }
             }
@@ -980,7 +1001,12 @@ struct DFlash2Model {
         float* out_q_prob = nullptr,  // [block_size-1] q(chosen_tok)
         int32_t (*out_q_ids)[DF_SEL_TOPK] = nullptr,
         float   (*out_q_dist)[DF_SEL_TOPK] = nullptr,
-        float* out_conf = nullptr     // [block_size-1] calibrated confidence p(chosen_tok) for adaptive verify width
+        float* out_conf = nullptr,    // [block_size-1] calibrated confidence p(chosen_tok) for adaptive verify width
+        const __half* d_lora_a = nullptr,
+        const __half* d_lora_b = nullptr,
+        float* d_lora_z = nullptr,
+        int lora_rank = 0,
+        float lora_scale = 0.0f
     ) {
         const int B = block_size;
         const int S = B - 1; // number of proposal slots (1..B-1)
@@ -1065,8 +1091,12 @@ struct DFlash2Model {
         }
 
         // 4. Single-pass multi-slot Top-16 Q6_K LM Head (d_xq_slots already holds Q8_1(d_prop_h) from g_post_attn[4]!)
+        if (d_lora_a && d_lora_b && d_lora_z && lora_rank > 0) {
+            lm_head_lora_a_kernel<<<dim3(lora_rank, S), 256, 0, stream>>>(d_lora_a, d_x + DF_HIDDEN, d_lora_z, lora_rank, DF_HIDDEN, S);
+        }
         dflash_top16_q6_k_stage1_kernel<<<DF_TOPK_GRID, 256, 0, stream>>>(
-            d_output_w_q6k, d_draft_rows, d_xq_slots, d_top16_s1, n_draft_vocab, S);
+            d_output_w_q6k, d_draft_rows, d_xq_slots, d_top16_s1, n_draft_vocab, S,
+            d_lora_b, d_lora_z, lora_rank, lora_scale);
         dflash_top16_stage2_kernel<<<S, 1, 0, stream>>>(d_top16_s1, d_top16_out, S);
 
         CUDA_CHECK(cudaMemcpyAsync(h_top16_pinned, d_top16_out, S * DF_SEL_TOPK * sizeof(CandPair), cudaMemcpyDeviceToHost, stream));

@@ -29,6 +29,8 @@ int main(int argc, char** argv) {
     int dflash2_block = 8;
     int dflash2_offset = 1;
     std::string kv_mode = "k8v4";
+    std::string lora_path = "";
+    float lora_scale = 1.0f;
     bool use_gpu_lru = false;
     bool use_sparse_qsa = false;
     bool thinking = false;
@@ -52,6 +54,8 @@ int main(int argc, char** argv) {
         else if (a == "--dflash2-block" && i + 1 < argc) dflash2_block = std::atoi(argv[++i]);
         else if (a == "--dflash2-offset" && i + 1 < argc) dflash2_offset = std::atoi(argv[++i]);
         else if (a == "--kv" && i + 1 < argc) kv_mode = argv[++i];
+        else if (a == "--lora" && i + 1 < argc) lora_path = argv[++i];
+        else if (a == "--lora-scale" && i + 1 < argc) lora_scale = std::atof(argv[++i]);
         else if (a == "--gpu-lru") use_gpu_lru = true;
         else if (a == "--sparse-qsa") use_sparse_qsa = true;
         else if (a == "--think") thinking = true;
@@ -74,6 +78,7 @@ int main(int argc, char** argv) {
 
     Qwen4Engine engine;
     engine.init(gguf, max_ctx, cache_mb, 24, dflash2_dir, dflash2_block, dflash2_offset, kv_mode, use_gpu_lru, use_sparse_qsa);
+    if (!lora_path.empty()) engine.load_lm_head_lora(lora_path, lora_scale);
     engine.profile_steps = do_profile;
     auto t_load = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (engine.dflash.loaded) {
