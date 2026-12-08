@@ -1804,7 +1804,9 @@ private:
                     __half* d_V_tile      = d_K_tile + (size_t)KV_TILE * 256;                                 // 0.5 MB (ends @ 48.1 MB < 51.3 MB!)
                     __half kq_scale_h     = __float2half(kq_scale);
 
-                    repack_q_for_tc_kernel<<<dim3(16, B), 256, 0, compute_stream>>>(d_q, d_q_tc, B);
+                    bool rot_kv = (kv_fmt == KVFormat::TQ4 || kv_fmt == KVFormat::SEAL2);
+                    if (rot_kv) repack_q_for_tc_wht_kernel<<<dim3(16, B), 256, 0, compute_stream>>>(d_q, d_q_tc, B);
+                    else        repack_q_for_tc_kernel<<<dim3(16, B), 256, 0, compute_stream>>>(d_q, d_q_tc, B);
                     for (int hkv = 0; hkv < 2; ++hkv) {
                         const __half* Q_h = d_q_tc + (size_t)hkv * M * 256;
                         fill_float_kernel<<<(M + 255) / 256, 256, 0, compute_stream>>>(d_m_row, -FLT_MAX, M);
@@ -1813,15 +1815,16 @@ private:
                         for (int t0 = 0; t0 < S; t0 += KV_TILE) {
                             int T = std::min(KV_TILE, S - t0);
                             if (kv_fmt == KVFormat::K8V4)       dequant_kv_tile_paged_k8v4_to_fp16_kernel<<<T, 256, 0, compute_stream>>>(d_kv_pages, q_idx, d_K_tile, d_V_tile, t0, T, hkv, 2, 256);
-                            else if (kv_fmt == KVFormat::TQ4)   dequant_kv_tile_paged_tq4_to_fp16_kernel<<<T, 256, 0, compute_stream>>>(d_kv_pages, q_idx, d_K_tile, d_V_tile, t0, T, hkv, 2, 256);
-                            else if (kv_fmt == KVFormat::SEAL2) dequant_kv_tile_paged_seal2_to_fp16_kernel<<<T, 256, 0, compute_stream>>>(d_kv_pages, q_idx, d_K_tile, d_V_tile, t0, T, hkv, 2, 256);
+                            else if (kv_fmt == KVFormat::TQ4)   dequant_kv_tile_paged_tq4_rot_to_fp16_kernel<<<T, 256, 0, compute_stream>>>(d_kv_pages, q_idx, d_K_tile, d_V_tile, t0, T, hkv, 2, 256);
+                            else if (kv_fmt == KVFormat::SEAL2) dequant_kv_tile_paged_seal2_rot_to_fp16_kernel<<<T, 256, 0, compute_stream>>>(d_kv_pages, q_idx, d_K_tile, d_V_tile, t0, T, hkv, 2, 256);
                             else                                dequant_kv_tile_paged_int8_to_fp16_kernel<<<T, 256, 0, compute_stream>>>(d_kv_pages, q_idx, d_K_tile, d_V_tile, t0, T, hkv, 2, 256);
                             CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, T, M, 256, &kq_scale_h, d_K_tile, CUDA_R_16F, 256, Q_h, CUDA_R_16F, 256, &zero_h, d_scores_f16, CUDA_R_16F, T, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                             flash_prefill_softmax_tile_f16_kernel<<<M, 256, 0, compute_stream>>>(d_scores_f16, d_probs_fp16, d_m_row, d_l_row, d_alpha_row, pos0, t0, T);
                             CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 256, M, T, &one_h, d_V_tile, CUDA_R_16F, 256, d_probs_fp16, CUDA_R_16F, T, &zero_h, d_o_tile_f16, CUDA_R_16F, 256, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                             flash_prefill_accum_o_f16_kernel<<<M, 256, 0, compute_stream>>>(d_o_acc, d_o_tile_f16, d_alpha_row, M);
                         }
-                        flash_prefill_finalize_o_f16_kernel<<<M, 256, 0, compute_stream>>>(d_o_acc, d_l_row, d_q_gate, d_qsa_out_f16 + (size_t)off * 4096, B, hkv);
+                        if (rot_kv) flash_prefill_finalize_o_f16_iwht_kernel<<<M, 256, 0, compute_stream>>>(d_o_acc, d_l_row, d_q_gate, d_qsa_out_f16 + (size_t)off * 4096, B, hkv);
+                        else        flash_prefill_finalize_o_f16_kernel<<<M, 256, 0, compute_stream>>>(d_o_acc, d_l_row, d_q_gate, d_qsa_out_f16 + (size_t)off * 4096, B, hkv);
                     }
                 }
                 const __half* W_o = dequant_tensor_to_fp16(L.attn_output, d_W_fp16, D, 4096);

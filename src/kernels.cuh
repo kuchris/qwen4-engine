@@ -1437,6 +1437,52 @@ __global__ void dequant_kv_tile_paged_seal2_to_fp16_kernel(
     V_tile[dst] = __float2half(iwht32_warp(vr, lane));
 }
 
+// v1.8 Rotated-Space O(S) WHT QSA Prefill: ZERO iwht32_warp inside the O(S^2) KV tile loop!
+__global__ void dequant_kv_tile_paged_tq4_rot_to_fp16_kernel(
+    uint8_t* const* __restrict__ kv_pages, int q_idx,
+    __half* __restrict__ K_tile, __half* __restrict__ V_tile,
+    int t0, int T, int hkv, int n_head_kv, int head_dim)
+{
+    int j = blockIdx.x, d = threadIdx.x;
+    if (j >= T || d >= head_dim) return;
+    int t = t0 + j;
+    const uint8_t* pg = kv_pages[t >> KV_PAGE_SHIFT] + (size_t)q_idx * KV_TQ4_LAYER_STRIDE;
+    int off_t = t & KV_PAGE_MASK;
+    int g = d >> 5, lane = d & 31;
+    size_t boff = ((size_t)off_t * n_head_kv + hkv) * 128 + g * 16 + (lane & 15);
+    size_t soff = ((size_t)off_t * n_head_kv + hkv) * 8 + g;
+    uint8_t pk = __ldg(&(pg + KV_TQ4_KDATA_OFF)[boff]);
+    uint8_t pv = __ldg(&(pg + KV_TQ4_VDATA_OFF)[boff]);
+    float ks = __half2float(__ldg(&reinterpret_cast<const __half*>(pg + KV_TQ4_KSCALE_OFF)[soff]));
+    float vs = __half2float(__ldg(&reinterpret_cast<const __half*>(pg + KV_TQ4_VSCALE_OFF)[soff]));
+    size_t dst = (size_t)j * head_dim + d;
+    K_tile[dst] = __float2half((float)(((lane >= 16) ? (pk >> 4) : (pk & 0x0F)) - 8) * ks);
+    V_tile[dst] = __float2half((float)(((lane >= 16) ? (pv >> 4) : (pv & 0x0F)) - 8) * vs);
+}
+
+__global__ void dequant_kv_tile_paged_seal2_rot_to_fp16_kernel(
+    uint8_t* const* __restrict__ kv_pages, int q_idx,
+    __half* __restrict__ K_tile, __half* __restrict__ V_tile,
+    int t0, int T, int hkv, int n_head_kv, int head_dim)
+{
+    int j = blockIdx.x, d = threadIdx.x;
+    if (j >= T || d >= head_dim) return;
+    int t = t0 + j;
+    const uint8_t* pg = kv_pages[t >> KV_PAGE_SHIFT] + (size_t)q_idx * KV_SEAL2_LAYER_STRIDE;
+    int off_t = t & KV_PAGE_MASK;
+    int g = d >> 5, lane = d & 31;
+    int sh = (lane >> 3) * 2;
+    size_t boff = ((size_t)off_t * n_head_kv + hkv) * 64 + g * 8 + (lane & 7);
+    size_t soff = ((size_t)off_t * n_head_kv + hkv) * 8 + g;
+    uint8_t pk = __ldg(&(pg + KV_SEAL2_KDATA_OFF)[boff]);
+    uint8_t pv = __ldg(&(pg + KV_SEAL2_VDATA_OFF)[boff]);
+    float ks = __half2float(__ldg(&reinterpret_cast<const __half*>(pg + KV_SEAL2_KSCALE_OFF)[soff]));
+    float vs = __half2float(__ldg(&reinterpret_cast<const __half*>(pg + KV_SEAL2_VSCALE_OFF)[soff]));
+    size_t dst = (size_t)j * head_dim + d;
+    K_tile[dst] = __float2half(dequant_lloyd2((pk >> sh) & 3) * ks);
+    V_tile[dst] = __float2half(dequant_lloyd2((pv >> sh) & 3) * vs);
+}
+
 // GQA-Shared Batched FlashDecoding on WHT-rotated tq4 or seal2 KV (ZERO WHT inside the t loop!!)
 template<int B, int MODE> // MODE 0 = tq4, MODE 1 = seal2
 __global__ void gqa_flash_decode_paged_rot_kernel(
@@ -2577,6 +2623,34 @@ __global__ void flash_prefill_finalize_o_f16_kernel(const float* __restrict__ O_
     size_t out_idx = ((size_t)b * 16 + hq) * 256 + d;
     float inv_l = 1.0f / fmaxf(l_row[r], 1e-9f);
     out_f16[out_idx] = __float2half((O_acc[(size_t)r * 256 + d] * inv_l) * sigmoid_f(gate[out_idx]));
+}
+
+// v1.8 Rotate Q ONCE during TC repack (O(S) instead of O(S^2)!)
+__global__ void repack_q_for_tc_wht_kernel(const float* __restrict__ q_in, __half* __restrict__ q_tc, int B) {
+    int hq = blockIdx.x;
+    int b  = blockIdx.y;
+    int d  = threadIdx.x;
+    int hkv = hq >> 3;
+    int g   = hq & 7;
+    float qv = q_in[((size_t)b * 16 + hq) * 256 + d];
+    float qr = wht32_warp(qv, d & 31);
+    size_t dst = ((size_t)hkv * (B * 8) + (size_t)b * 8 + g) * 256 + d;
+    q_tc[dst] = __float2half(qr);
+}
+
+// v1.8 Inverse-rotate O_acc ONCE during finalize (O(S) instead of O(S^2)!)
+__global__ void flash_prefill_finalize_o_f16_iwht_kernel(const float* __restrict__ O_acc, const float* __restrict__ l_row,
+                                                         const float* __restrict__ gate, __half* __restrict__ out_f16,
+                                                         int B, int hkv) {
+    int r = blockIdx.x;
+    int d = threadIdx.x;
+    int b = r >> 3;
+    int g = r & 7;
+    int hq = hkv * 8 + g;
+    size_t out_idx = ((size_t)b * 16 + hq) * 256 + d;
+    float inv_l = 1.0f / fmaxf(l_row[r], 1e-9f);
+    float ov = iwht32_warp(O_acc[(size_t)r * 256 + d] * inv_l, d & 31);
+    out_f16[out_idx] = __float2half(ov * sigmoid_f(gate[out_idx]));
 }
 
 __global__ void fill_float_kernel(float* __restrict__ dst, float val, int N) {
