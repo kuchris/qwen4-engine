@@ -6,9 +6,14 @@ Zero `llama.cpp` dependencies. Every GGUF loader, BPE tokenizer, quantization ke
 
 ---
 
-## Highlights (v2.0)
+## Highlights (v2.1)
 
-- **193.7 tok/s Decode / 4,019.9 tok/s Peak Prefill / 3,023.3 tok/s @ 35.8K / 2,570.8 tok/s @ 68K** on an **RTX 4080 Laptop (12 GB VRAM) + i9-13980HX (64 GB DDR5)**
+- **193.7 tok/s Decode / 6,120.2 tok/s Peak Prefill (5,922.9 tok/s E2E @ 16K) / 5,356.2 tok/s @ 32K / 5,178.9 tok/s @ 8K** on an **RTX 4080 Laptop (12 GB VRAM) + i9-13980HX (64 GB DDR5)**
+- **v2.1 Ada Native FP8 (`E4M3`) Tensor Core Prefill Engine (`src/fp8_gemm.cuh`)**:
+  - **100% Ada Native FP8 (`cublasLtMatmul` + `FAST_ACCUM=1` + cached plans)** across `hc_mix_full_n`, GDN (`attn_qkv_gate`, `ssm_beta_alpha`, `ssm_out`), QSA (`attn_q`, `K^T·Q`, 1-byte FP8 `P`, `V^T·P`, `attn_output`), Router, Shared Expert, and Hoisted-Dequant MoE (`MOE_BATCH=1024`, 1-pass fused SwiGLU→FP8, zero-alloc flat counting-sort)
+  - **16K BF16 Macro-Chunk** (`d_pf_res_hc_all` in BF16 = 268 MB @ 16K, zero-page-fault pinned embedding upload + GPU 4× expand) — halves per-token PCIe cold-expert amortization
+  - **1× Hoisted QSA FP8 KV Tiles** (`QSA_BATCH=512, KV_TILE=2048` — 15.5× fewer KV dequants/transposes) + **Full-SM `batchCount=256` GDN WY** (`GDN_BATCH=512`, FP16 L2-hot `conv1d`, 2×-rate `CUBLAS_COMPUTE_16F` state updates fused into FP32 `S_cur`)
+  - **Direct FP8 Fused Finalize** across HC collapse, GDN output, and QSA output (eliminates ~39 GB of intermediate FP32/FP16 roundtrips per 16K prefill)
 - **512K–1M Elastic Context on 12 GB VRAM** via 1024-token paged KV borrowing tail slots dynamically from the GPU ExpertCache slab:
   - `tq4` (Walsh-Hadamard 32 rotated 4.5-bit K+V): **5.90 MB / 1024-tok page** → **911K** elastic ceiling (default **512K**), **100% NIAH-16K, NIAH-32K & NIAH-64K (67,957 tok) PASS**
   - `seal2` (Walsh-Hadamard 32 rotated 2.5-bit Gaussian Lloyd-Max K+V): **3.28 MB / 1024-tok page** → **1.82M** elastic ceiling (**1M** tested), **100% NIAH-16K & NIAH-32K PASS**
@@ -38,16 +43,14 @@ Measured on **ROG Strix G634JZ** (RTX 4080 Laptop 12 GB VRAM / 432 GB/s / 48 MB 
 | **`tq4` (v1.5 default)** | **5.90 MB (4 slots)** | **911K (512K active)** | **PASS (3,197.9 tok/s, 5.49s)** | **PASS (3,022.3 tok/s, 11.83s)** |
 | `seal2` | 3.28 MB (2 slots) | **1,822K (1M+ capable)** | **PASS** (2,509.0 tok/s, 7.00s) | **PASS** (2,252.1 tok/s, 15.88s) |
 
-### Prefill Scaling (v2.0 `tq4` 512K + Global v3.1 LoRA)
+### Prefill Scaling (v2.1 Ada FP8 `tq4` 512K + DFlash2 + Global v3.1 LoRA)
 
-| Prompt Length | v1.2/v1.3 (`tq4`) | **v2.0 (`tq4` + LoRA)** | Speedup | NIAH |
-|---------------|-------------------|-------------------------|---------|------|
-| `pp1K` (1,036 tok) | 1,003.2 tok/s (1.08s) | **1,646.3 tok/s** (0.63s) | **+64.1%** | — |
-| `pp4K` (4,020 tok) | 2,470.8 tok/s (1.63s) | **3,130.3 tok/s** (1.28s) | **+26.7%** | — |
-| `pp8K` (8,306 tok) | 3,129.0 tok/s (2.74s) | **4,019.9 tok/s** (2.07s) | **+28.5%** | — |
-| `NIAH-16K` (17,557 tok) | 2,536.6 tok/s (6.92s) | **3,197.9 tok/s** (5.49s) | **+26.1%** | **PASS** |
-| `NIAH-32K` (35,758 tok) | 2,289.9 tok/s (15.62s) | **3,023.3 tok/s** (11.83s) | **+32.0%** | **PASS** |
-| `NIAH-64K` (67,957 tok) | — | **2,570.8 tok/s** (26.43s) | 67 KV pages | **PASS** |
+| Prompt Length | v1.3 (`tq4`) | v2.0 (`tq4` FP16) | **v2.1 (`tq4` Ada FP8)** | Speedup vs v1.3 | NIAH |
+|---------------|--------------|-------------------|--------------------------|-----------------|------|
+| `pp8K` (8,047 tok) | 3,129.0 tok/s | 4,019.9 tok/s (2.07s) | **5,178.9 tok/s** (4,931.9 E2E, 1.63s) | **+65.5%** | **PASS** |
+| `NIAH-16K` (15,728 tok) | 2,536.6 tok/s | 3,197.9 tok/s (5.49s) | **6,120.2 tok/s** (5,922.9 E2E, 2.66s) | **+141.3%** | **PASS** |
+| `NIAH-32K` (31,409 tok) | 2,289.9 tok/s | 3,023.3 tok/s (11.83s) | **5,356.2 tok/s E2E** (5.86s) | **+133.9%** | **PASS** |
+| `NIAH-64K` (67,957 tok) | — | 2,570.8 tok/s (26.43s) | — | 67 KV pages | **PASS** |
 
 ### Decode & Prefill Throughput (Hybrid AVX-VNNI vs GPU-LRU UVA)
 
