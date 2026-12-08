@@ -106,6 +106,7 @@ public:
     int n_dyn_draft_base  = 0;
     // Online confidence calibration for Basalt-style adaptive verify width
     double dflash_conf_scale = 0.90;
+    double dflash_ema_acc    = 0.75; // Online EMA acceptance rate for adaptive temp>0 verify width!
     // 29-layer GDN pre-MoE+Router CUDA Graphs + 10-layer QSA projection CUDA Graphs!
     cudaGraphExec_t g_gdn_pre[30][9] = {};
     cudaGraphExec_t g_qsa_proj[10][9] = {};
@@ -1151,6 +1152,9 @@ public:
         //    When cold (50%), slope rises (+0.25x) -> avoids wasted DDR5 misses!
         double hr = (expert_cache.total_lookups > 1000) ? (expert_cache.hit_rate() * 0.01) : 0.70;
         double slope = 0.10 + 0.28 * (1.0 - hr);
+        if (temp > 0.0f) {
+            slope *= (1.0 + 0.70 * std::max(0.0, 0.72 - dflash_ema_acc));
+        }
         int B = 2;
         double best_rate = 0.0;
         double exp_tok = 1.0;
@@ -1376,6 +1380,7 @@ public:
             emitted.push_back(next_tok);
         }
         mtp_accepted += n_acc;
+        dflash_ema_acc = 0.85 * dflash_ema_acc + 0.15 * ((double)n_acc / (double)std::max(1, K));
 
         if (n_acc < K) {
             fp16_to_f32_copy_kernel<<<(ssm_snap_stride + 255) / 256, 256, 0, compute_stream>>>(

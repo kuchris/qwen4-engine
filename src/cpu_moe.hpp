@@ -129,6 +129,10 @@ static inline void dot_iq4_xs_q8k_multi(const uint8_t* __restrict__ row_ptr,
     for (int t = 0; t < M; ++t) acc[t] = 0.0f;
 
     for (int b = 0; b < nb; ++b) {
+        if (b + 1 < nb) {
+            _mm_prefetch(reinterpret_cast<const char*>(&blocks[b + 1]), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(&blocks[b + 1]) + 64, _MM_HINT_T0);
+        }
         const auto& blk = blocks[b];
         float d_w = fp16_to_f32_fast(blk.d);
         float d_prod[M];
@@ -176,6 +180,10 @@ static inline void dot_q4_k_q8k_multi(const uint8_t* __restrict__ row_ptr,
     for (int t = 0; t < M; ++t) acc[t] = 0.0f;
 
     for (int b = 0; b < nb; ++b) {
+        if (b + 1 < nb) {
+            _mm_prefetch(reinterpret_cast<const char*>(&blocks[b + 1]), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(&blocks[b + 1]) + 64, _MM_HINT_T0);
+        }
         const auto& blk = blocks[b];
         float d_w = fp16_to_f32_fast(blk.d);
         float dmin_w = fp16_to_f32_fast(blk.dmin);
@@ -231,6 +239,10 @@ static inline void dot_q5_k_q8k_multi(const uint8_t* __restrict__ row_ptr,
     for (int t = 0; t < M; ++t) acc[t] = 0.0f;
 
     for (int b = 0; b < nb; ++b) {
+        if (b + 1 < nb) {
+            _mm_prefetch(reinterpret_cast<const char*>(&blocks[b + 1]), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(&blocks[b + 1]) + 64, _MM_HINT_T0);
+        }
         const auto& blk = blocks[b];
         float d_w = fp16_to_f32_fast(blk.d);
         float dmin_w = fp16_to_f32_fast(blk.dmin);
