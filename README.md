@@ -6,18 +6,18 @@ Zero `llama.cpp` dependencies. Every GGUF loader, BPE tokenizer, quantization ke
 
 ---
 
-## Highlights (v1.4)
+## Highlights (v1.5)
 
-- **193.7 tok/s Decode / 3,803.4 tok/s Peak Prefill** on an **RTX 4080 Laptop (12 GB VRAM) + i9-13980HX (64 GB DDR5)**
+- **193.7 tok/s Decode / 4,019.9 tok/s Peak Prefill / 3,022.3 tok/s at 35.8K Context** on an **RTX 4080 Laptop (12 GB VRAM) + i9-13980HX (64 GB DDR5)**
 - **512K–1M Elastic Context on 12 GB VRAM** via 1024-token paged KV borrowing tail slots dynamically from the GPU ExpertCache slab:
   - `tq4` (Walsh-Hadamard 32 rotated 4.5-bit K+V): **5.90 MB / 1024-tok page** → **911K** elastic ceiling (default **512K**), **100% NIAH-16K & NIAH-32K PASS**
   - `seal2` (Walsh-Hadamard 32 rotated 2.5-bit Gaussian Lloyd-Max K+V): **3.28 MB / 1024-tok page** → **1.82M** elastic ceiling (**1M** tested), **100% NIAH-16K & NIAH-32K PASS**
   - `k8v4` (INT8 K + 4-bit V): **8.23 MB / 1024-tok page** → **729K** elastic ceiling, peak short-context decode (**193.7 tok/s**)
-- **Hybrid GPU-Hit + 24-Core AVX-VNNI CPU-Miss MoE** (Decode & Short/Medium Prefill `N ≤ 4608`): 36.8% hot experts (3,773 slots) resident in VRAM; cache misses execute in parallel on a persistent 24-worker AVX-VNNI thread pool over 64 GB/s DDR5 (**3.6× faster** than PCIe UVA reads on decode; **+55% faster** on `pp1K` prefill)
-- **v1.4 Prefill Turbo**:
-  - **Chunk-64 WY-Transform Tensor-Core GDN Prefill** (`cublasGemmStridedBatchedEx`, column-parallel zero-sync `(I+A)⁻¹` in SMEM)
-  - **Ada 2×-Rate `CUBLAS_COMPUTE_16F` Tensor Cores** across Dense (`attn_qkv_gate`, `ssm_out`, `attn_q`, `attn_output`, `shexp`), QSA (`QKᵀ`, `PV` with `KV_TILE=1024` co-resident with hoisted `W_q`), and Hoisted-Dequant MoE (`m > 32`)
-  - **Hybrid AVX-VNNI + F16C Cold-Expert Prefill Offload** (`N ≤ 4608`) + Pinned Router D2H & Index Staging
+- **Hybrid GPU-Hit + 24-Core AVX-VNNI CPU-Miss MoE** (Decode & Short/Medium Prefill `N ≤ 4608` with zero-page-fault reusable `PrefillCPUScratch`): 36.8% hot experts (3,773 slots) resident in VRAM; cache misses execute in parallel on 24 AVX-VNNI cores over 64 GB/s DDR5 (**3.6× faster** than PCIe UVA reads on decode; **+61% faster** on `pp1K` prefill)
+- **v1.5 Prefill Turbo (4,020 tok/s Peak, 3,022 tok/s @ 35.8K)**:
+  - **Chunk-64 WY-Transform Tensor-Core GDN Prefill** (`cublasGemmStridedBatchedEx`, column-parallel zero-sync `(I+A)⁻¹` in SMEM) + 128-block full-SM `conv1d`
+  - **100% Ada 2×-Rate `CUBLAS_COMPUTE_16F` Tensor Cores** across `hc_mix_full_n` (`HC_BATCH=1024`, zero FP32 `d_xn`/`d_hc_gate` roundtrip), Dense (`attn_qkv_gate`, `ssm_out`, `attn_q`, `attn_output`, `shexp`), QSA (`QKᵀ`, `PV` with `KV_TILE=1024` co-resident with hoisted `W_q`), and Hoisted-Dequant MoE (`m > 32`)
+  - **JSON Structural Auto-Termination + GPU Logit Bitmask** (`response_format: {"type": "json_object"}`) + native `lm_head` GGUF LoRA (`--lora`, fused into main `output.weight` and DFlash2 draft head)
 - **DFlash2 Block-8 Speculative Decoding** (`Q8_0` SoA GPU + FR-Spec 131K bilingual draft head)
 - **L2 Cache Persistence Window (24 MB)** + **29-Layer GDN & 10-Layer QSA Pre-Attention CUDA Graphs**
 - **Multi-Session Host-RAM KV + Recurrent State Parking** (`MAX_PARKED_SESSIONS = 4`): switch between WebUI tabs and coding agents without evicting prefix cache (`reuse=park`, **6.2× faster TTFT**)
@@ -31,21 +31,21 @@ Measured on **ROG Strix G634JZ** (RTX 4080 Laptop 12 GB VRAM / 432 GB/s / 48 MB 
 
 ### KV Compression × Elastic Context × NIAH Accuracy
 
-| KV Mode | Bytes / 1024-tok Page | 12 GB Elastic Ceiling | NIAH-16K (17.5K tok) | NIAH-32K (35.7K tok) |
+| KV Mode | Bytes / 1024-tok Page | 12 GB Elastic Ceiling | NIAH-16K (17.5K tok) | NIAH-32K (35.8K tok) |
 |---------|-----------------------|-----------------------|----------------------|----------------------|
 | `k8v4` | 8.23 MB (5 slots) | 729K | PASS | PASS |
-| **`tq4` (v1.4 default)** | **5.90 MB (4 slots)** | **911K (512K active)** | **PASS (2,996.7 tok/s, 5.86s)** | **PASS (2,883.7 tok/s, 12.40s)** |
+| **`tq4` (v1.5 default)** | **5.90 MB (4 slots)** | **911K (512K active)** | **PASS (3,197.9 tok/s, 5.49s)** | **PASS (3,022.3 tok/s, 11.83s)** |
 | `seal2` | 3.28 MB (2 slots) | **1,822K (1M+ capable)** | **PASS** (2,509.0 tok/s, 7.00s) | **PASS** (2,252.1 tok/s, 15.88s) |
 
-### Prefill Scaling (v1.4 `tq4` 512K)
+### Prefill Scaling (v1.5 `tq4` 512K + Global v3.1 LoRA)
 
-| Prompt Length | v1.2/v1.3 (`tq4`) | **v1.4 Prefill Turbo (`tq4`)** | Speedup |
+| Prompt Length | v1.2/v1.3 (`tq4`) | **v1.5 Prefill Turbo (`tq4`)** | Speedup |
 |---------------|-------------------|--------------------------------|---------|
-| `pp1K` (1,036 tok) | 1,003.2 tok/s (1.08s) | **1,555.6 tok/s** (0.67s) | **+55.1%** |
-| `pp4K` (4,020 tok) | 2,470.8 tok/s (1.63s) | **2,894.5 tok/s** (1.39s) | **+17.1%** |
-| `pp8K` (8,306 tok) | 3,129.0 tok/s (2.74s) | **3,803.4 tok/s** (2.18s) | **+21.6%** |
-| `NIAH-16K` (17,557 tok) | 2,536.6 tok/s (6.92s) | **2,996.7 tok/s** (5.86s) | **+18.1%** |
-| `NIAH-32K` (35,758 tok) | 2,289.9 tok/s (15.62s) | **2,883.7 tok/s** (12.40s) | **+25.9%** |
+| `pp1K` (1,036 tok) | 1,003.2 tok/s (1.08s) | **1,646.3 tok/s** (0.63s) | **+64.1%** |
+| `pp4K` (4,020 tok) | 2,470.8 tok/s (1.63s) | **3,130.3 tok/s** (1.28s) | **+26.7%** |
+| `pp8K` (8,306 tok) | 3,129.0 tok/s (2.74s) | **4,019.9 tok/s** (2.07s) | **+28.5%** |
+| `NIAH-16K` (17,557 tok) | 2,536.6 tok/s (6.92s) | **3,197.9 tok/s** (5.49s) | **+26.1%** |
+| `NIAH-32K` (35,758 tok) | 2,289.9 tok/s (15.62s) | **3,022.3 tok/s** (11.83s) | **+32.0%** |
 
 ### Decode & Prefill Throughput (Hybrid AVX-VNNI vs GPU-LRU UVA)
 

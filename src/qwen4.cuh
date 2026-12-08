@@ -196,6 +196,7 @@ public:
 
     GPUExpertCache expert_cache;
     cpu_moe::CPUMoEPool cpu_pool;
+    cpu_moe::PrefillCPUScratch pf_cpu_scratch;
 
     cublasHandle_t cublas = nullptr;
     cudaStream_t compute_stream = nullptr;
@@ -1446,34 +1447,41 @@ private:
         return dst;
     }
 
-    // Full-N HC mix: dequantizes down_inject & up ONCE per layer + fused RMSNorm->FP16 & split->FP16!
+    // Full-N HC mix: 100% Ada 2x-rate FP16 Tensor Cores + HC_BATCH=1024 + ZERO FP32 d_xn/d_hc_gate roundtrips!
     void hc_mix_full_n(const float* d_res_all, const GPUTensor& norm, const GPUTensor& down_inj, const GPUTensor& up,
                        float* d_cur_all, float* d_inj_all, int N) {
         int D = cfg.n_embd, hc = cfg.hc_mult, hc_dim = D * hc, hc_lr = cfg.hc_low_rank;
         int down_out = hc_lr + hc;
         const __half* W_down = dequant_tensor_to_fp16(down_inj, d_W_fp16, down_out, hc_dim);
         const __half* W_up   = dequant_tensor_to_fp16(up, d_W_fp16 + (size_t)down_out * hc_dim, hc_dim, hc_lr);
-        float alpha_d = 1.0f / (float)hc, one_f = 1.0f, zero_f = 0.0f;
+        __half alpha_dh = __float2half(1.0f / (float)hc), one_h = __float2half(1.0f), zero_h = __float2half(0.0f);
 
-        for (int off = 0; off < N; off += MAX_PREFILL_BATCH) {
-            int B = std::min(MAX_PREFILL_BATCH, N - off);
+        // Scratch inside d_W_fp16 (51.3 MB): weights use [0..8.5 MB]; HC_BATCH=1024 uses [9..28 MB]!
+        constexpr int HC_BATCH = 1024;
+        uint8_t* hc_scr        = reinterpret_cast<uint8_t*>(d_W_fp16) + 9ULL * 1024 * 1024;
+        __half* d_lo_inj_f16   = reinterpret_cast<__half*>(hc_scr);                        // 0.53 MB
+        __half* d_lo_f16       = reinterpret_cast<__half*>(hc_scr + 1ULL * 1024 * 1024);   // 0.52 MB
+        __half* d_hc_gate_f16  = reinterpret_cast<__half*>(hc_scr + 2ULL * 1024 * 1024);   // 16.8 MB
+
+        for (int off = 0; off < N; off += HC_BATCH) {
+            int B = std::min(HC_BATCH, N - off);
             const float* d_rh = d_res_all + (size_t)off * hc_dim;
-            rms_norm_dual_f16_kernel<<<B * hc, 256, 0, compute_stream>>>(
-                d_rh, (const float*)norm.d_ptr, d_xn, d_X_fp16, D, cfg.rms_eps, hc);
+            rms_norm_f16_only_kernel<<<B * hc, 256, 0, compute_stream>>>(
+                d_rh, (const float*)norm.d_ptr, d_X_fp16, D, cfg.rms_eps, hc);
             CUBLAS_CHECK(cublasGemmEx(
                 cublas, CUBLAS_OP_T, CUBLAS_OP_N, down_out, B, hc_dim,
-                &alpha_d, W_down, CUDA_R_16F, hc_dim, d_X_fp16, CUDA_R_16F, hc_dim,
-                &zero_f, d_lo_inject, CUDA_R_32F, down_out,
-                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-            split_lo_inject_f16_kernel<<<dim3((down_out + 255) / 256, B), 256, 0, compute_stream>>>(
-                d_lo_inject, d_X_fp16, d_inj_all + (size_t)off * hc, B, hc_lr, hc);
+                &alpha_dh, W_down, CUDA_R_16F, hc_dim, d_X_fp16, CUDA_R_16F, hc_dim,
+                &zero_h, d_lo_inj_f16, CUDA_R_16F, down_out,
+                CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            split_lo_inject_f16_in_kernel<<<dim3((down_out + 255) / 256, B), 256, 0, compute_stream>>>(
+                d_lo_inj_f16, d_lo_f16, d_inj_all + (size_t)off * hc, B, hc_lr, hc);
             CUBLAS_CHECK(cublasGemmEx(
                 cublas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, B, hc_lr,
-                &one_f, W_up, CUDA_R_16F, hc_lr, d_X_fp16, CUDA_R_16F, hc_lr,
-                &zero_f, d_hc_gate, CUDA_R_32F, hc_dim,
-                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-            hc_collapse_batched_kernel<<<dim3(D / 256, B), 256, 0, compute_stream>>>(
-                d_xn, d_hc_gate, d_cur_all + (size_t)off * D, B, D, hc);
+                &one_h, W_up, CUDA_R_16F, hc_lr, d_lo_f16, CUDA_R_16F, hc_lr,
+                &zero_h, d_hc_gate_f16, CUDA_R_16F, hc_dim,
+                CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            hc_collapse_batched_f16_kernel<<<dim3(D / 256, B), 256, 0, compute_stream>>>(
+                d_X_fp16, d_hc_gate_f16, d_cur_all + (size_t)off * D, B, D, hc);
         }
     }
 
@@ -1624,7 +1632,7 @@ private:
                         &one_f, W_ba, CUDA_R_16F, D, X_sub, CUDA_R_16F, D,
                         &zero_f, d_ba, CUDA_R_32F, 64,
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                    ssm_conv1d_silu_batched_f16_kernel<<<8192 / 256, 256, 0, compute_stream>>>(
+                    ssm_conv1d_silu_batched_f16_kernel<<<8192 / 64, 64, 0, compute_stream>>>(
                         d_qkvz_f16, d_conv_state + conv_off, (const float*)L.ssm_conv1d.d_ptr, d_qkv_conv, B, 8192);
                     float* d_qn = d_q;
                     float* d_kn = d_q + (size_t)B * 2048;
@@ -1885,18 +1893,23 @@ private:
             if (N >= 256 && N <= 4608 && cold_list.size() >= 16) {
                 std::sort(cold_list.begin(), cold_list.end(),
                           [&](int a, int b) { return exp_toks[a].size() < exp_toks[b].size(); });
-                int max_cpu_exps = (N <= 2048) ? 72 : 48;
-                int max_cpu_m    = (N <= 2048) ? 24 : 36;
+                // Token-budgeted Hybrid CPU offload (optimal for N <= 4608; GPU Tensor Cores dominate above 4608!)
+                int max_cpu_exps = (N <= 2048) ? 64 : 56;
+                int max_cpu_m    = (N <= 2048) ? 20 : 40;
+                int tok_budget   = (N <= 2048) ? 640 : 850;
+                int tok_used     = 0;
                 std::vector<int> gpu_cold_rem;
                 gpu_cold_rem.reserve(cold_list.size());
                 for (int e : cold_list) {
-                    if ((int)cpu_cold_jobs.size() < max_cpu_exps && (int)exp_toks[e].size() <= max_cpu_m) {
+                    int em_sz = (int)exp_toks[e].size();
+                    if ((int)cpu_cold_jobs.size() < max_cpu_exps && em_sz <= max_cpu_m && tok_used + em_sz <= tok_budget) {
                         const uint8_t* hb = expert_cache.get_host_expert(il, e);
                         cpu_cold_jobs.push_back({
                             hb, hb + em.gate_bytes, hb + em.gate_bytes + em.up_bytes,
                             em.gate_type, em.up_type, em.down_type,
-                            exp_toks[e].data(), exp_ws[e].data(), (int)exp_toks[e].size()
+                            exp_toks[e].data(), exp_ws[e].data(), em_sz
                         });
+                        tok_used += em_sz;
                     } else {
                         gpu_cold_rem.push_back(e);
                     }
@@ -2050,7 +2063,7 @@ private:
                     cpu_cold_jobs.data(), (int)cpu_cold_jobs.size(),
                     reinterpret_cast<const uint16_t*>(h_pf_cur_f16_pin),
                     reinterpret_cast<uint16_t*>(h_pf_cpu_out_f16_pin),
-                    N, D, F);
+                    N, D, F, pf_cpu_scratch);
                 CUDA_CHECK(cudaMemcpyAsync(d_X_fp16, h_pf_cpu_out_f16_pin, (size_t)N * D * sizeof(__half),
                                            cudaMemcpyHostToDevice, compute_stream));
                 add_f16_to_f32_kernel<<<((size_t)N * D + 255) / 256, 256, 0, compute_stream>>>(

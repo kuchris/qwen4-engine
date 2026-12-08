@@ -223,6 +223,24 @@ __global__ void hc_collapse_batched_kernel(const float* __restrict__ xn, const f
     mixed[(size_t)b * D + i] = acc / (float)hc;
 }
 
+__global__ void hc_collapse_batched_f16_kernel(const __half* __restrict__ xn, const __half* __restrict__ gate,
+                                               float* __restrict__ mixed, int B, int D, int hc) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    if (i >= D || b >= B) return;
+    const __half* xnb = xn + (size_t)b * hc * D;
+    const __half* gb  = gate + (size_t)b * hc * D;
+    float acc = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        if (c < hc) {
+            int idx = c * D + i;
+            acc += __half2float(xnb[idx]) * sigmoid_f(__half2float(gb[idx]));
+        }
+    }
+    mixed[(size_t)b * D + i] = acc / (float)hc;
+}
+
 // Batched HC Combine: res_hc[b, c, i] += block_out[b, i] * (2 * sigmoid(inject[b, c]))
 __global__ void hc_combine_batched_kernel(float* __restrict__ res_hc, const float* __restrict__ block_out,
                                           const float* __restrict__ inject, int B, int D, int hc) {
@@ -930,6 +948,43 @@ __global__ void split_lo_inject_f16_kernel(const float* __restrict__ lo_inject, 
     else           inject[(size_t)b * hc + (i - hc_lr)] = v;
 }
 
+__global__ void rms_norm_f16_only_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                         __half* __restrict__ y_f16, int D, float eps, int w_stride_groups) {
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    const float* xr = x + (size_t)row * D;
+    __half*      yh = y_f16 + (size_t)row * D;
+    const float* wr = w + (size_t)(row % w_stride_groups) * D;
+    float sum = 0.0f;
+    for (int i = tid; i < D; i += 256) { float v = xr[i]; sum += v * v; }
+    sum = warp_reduce_sum(sum);
+    __shared__ float smem[8];
+    int lane = tid & 31, wid = tid >> 5;
+    if (lane == 0) smem[wid] = sum;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? smem[lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0) smem[0] = rsqrtf(v / (float)D + eps);
+    }
+    __syncthreads();
+    float s = smem[0];
+    for (int i = tid; i < D; i += 256) {
+        yh[i] = __float2half(xr[i] * s * wr[i]);
+    }
+}
+
+__global__ void split_lo_inject_f16_in_kernel(const __half* __restrict__ lo_inject, __half* __restrict__ lo_f16,
+                                              float* __restrict__ inject, int B, int hc_lr, int hc) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    int tot = hc_lr + hc;
+    if (i >= tot || b >= B) return;
+    float v = __half2float(lo_inject[(size_t)b * tot + i]);
+    if (i < hc_lr) lo_f16[(size_t)b * hc_lr + i] = __float2half(silu_f(v));
+    else           inject[(size_t)b * hc + (i - hc_lr)] = v;
+}
+
 // In-place scale block_out[b, :] *= sigmoid(dot(cur[b, :], gate_w[:])) for full-N Shared Expert prefill!
 // Grid = N, Block = 256
 __global__ void scale_gated_shexp_inplace_kernel(float* __restrict__ block_out,
@@ -1364,19 +1419,19 @@ __global__ void gqa_flash_decode_paged_rot_kernel(
         float kv, vv;
         if constexpr (MODE == 0) {
             size_t boff = ((size_t)off_t * n_head_kv + hkv) * 128 + wid * 16 + (lane & 15);
-            uint8_t pk = (pg + KV_TQ4_KDATA_OFF)[boff];
-            uint8_t pv = (pg + KV_TQ4_VDATA_OFF)[boff];
-            float ks = __half2float(reinterpret_cast<const __half*>(pg + KV_TQ4_KSCALE_OFF)[soff]);
-            float vs = __half2float(reinterpret_cast<const __half*>(pg + KV_TQ4_VSCALE_OFF)[soff]);
+            uint8_t pk = __ldg(&(pg + KV_TQ4_KDATA_OFF)[boff]);
+            uint8_t pv = __ldg(&(pg + KV_TQ4_VDATA_OFF)[boff]);
+            float ks = __half2float(__ldg(&reinterpret_cast<const __half*>(pg + KV_TQ4_KSCALE_OFF)[soff]));
+            float vs = __half2float(__ldg(&reinterpret_cast<const __half*>(pg + KV_TQ4_VSCALE_OFF)[soff]));
             kv = (float)(((lane >= 16) ? (pk >> 4) : (pk & 0x0F)) - 8) * ks;
             vv = (float)(((lane >= 16) ? (pv >> 4) : (pv & 0x0F)) - 8) * vs;
         } else {
             int sh = (lane >> 3) * 2;
             size_t boff = ((size_t)off_t * n_head_kv + hkv) * 64 + wid * 8 + (lane & 7);
-            uint8_t pk = (pg + KV_SEAL2_KDATA_OFF)[boff];
-            uint8_t pv = (pg + KV_SEAL2_VDATA_OFF)[boff];
-            float ks = __half2float(reinterpret_cast<const __half*>(pg + KV_SEAL2_KSCALE_OFF)[soff]);
-            float vs = __half2float(reinterpret_cast<const __half*>(pg + KV_SEAL2_VSCALE_OFF)[soff]);
+            uint8_t pk = __ldg(&(pg + KV_SEAL2_KDATA_OFF)[boff]);
+            uint8_t pv = __ldg(&(pg + KV_SEAL2_VDATA_OFF)[boff]);
+            float ks = __half2float(__ldg(&reinterpret_cast<const __half*>(pg + KV_SEAL2_KSCALE_OFF)[soff]));
+            float vs = __half2float(__ldg(&reinterpret_cast<const __half*>(pg + KV_SEAL2_VSCALE_OFF)[soff]));
             kv = dequant_lloyd2((pk >> sh) & 3) * ks;
             vv = dequant_lloyd2((pv >> sh) & 3) * vs;
         }
@@ -1410,7 +1465,6 @@ __global__ void gqa_flash_decode_paged_rot_kernel(
 
         #pragma unroll
         for (int q = 0; q < NQ; ++q) acc_o[q] = acc_o[q] * s_alpha[q] + s_p[q] * vv;
-        __syncthreads();
     }
 
     #pragma unroll

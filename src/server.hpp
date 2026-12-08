@@ -907,6 +907,9 @@ inline void run_server(Qwen4Engine& engine, const BPETokenizer& tok,
                 }
             };
 
+            int  json_depth = 0;
+            bool json_started = false, json_in_str = false, json_esc = false;
+
             auto emit_tok = [&](int32_t tid) -> bool {
                 if (tid == tok.eos_id || tid == tok.im_end_id) return false;
                 std::string piece = tok.decode_token(tid);
@@ -918,6 +921,30 @@ inline void run_server(Qwen4Engine& engine, const BPETokenizer& tok,
                     size_t sp = pending.find(ss);
                     if (sp != std::string::npos) {
                         pending.resize(sp);
+                        process_pending(true);
+                        return false;
+                    }
+                }
+                // JSON structural auto-termination: once top-level {...} or [...] closes, trim any trailing text & stop!
+                if (json_mode && !in_think) {
+                    size_t cut_pos = std::string::npos;
+                    size_t start_scan = pending.size() - piece.size();
+                    for (size_t i = start_scan; i < pending.size(); ++i) {
+                        char ch = pending[i];
+                        if (json_in_str) {
+                            if (json_esc) json_esc = false;
+                            else if (ch == '\\') json_esc = true;
+                            else if (ch == '"') json_in_str = false;
+                        } else {
+                            if (ch == '"') json_in_str = true;
+                            else if (ch == '{' || ch == '[') { json_started = true; json_depth++; }
+                            else if (ch == '}' || ch == ']') {
+                                if (json_started && --json_depth == 0) { cut_pos = i + 1; break; }
+                            }
+                        }
+                    }
+                    if (cut_pos != std::string::npos) {
+                        pending.resize(cut_pos);
                         process_pending(true);
                         return false;
                     }

@@ -499,48 +499,63 @@ struct PrefillColdJob {
     int m;
 };
 
+// Reusable scratch for zero-allocation, zero-page-fault Hybrid CPU/GPU prefill!
+struct PrefillCPUScratch {
+    std::vector<uint8_t>    touched;
+    std::vector<int>        touched_list;
+    std::vector<int>        job_m_off;
+    std::vector<block_q8_K> x_q8k;
+    std::vector<float>      act_f32;
+    std::vector<block_q8_K> act_q8k;
+    std::vector<float>      y_f32;
+};
+
 // Parallel 24-core AVX-VNNI + F16C CPU offload for cold small-m experts during Prefill!
-// Runs 100% in parallel with GPU executing VRAM-hit + large-m experts -> breaks 12GB laptop PCIe wall!
+// Uses reusable scratch (ZERO per-layer mmap/page-faults!) and zeros only touched tokens!
 static inline void run_prefill_cold_experts(
     const PrefillColdJob* jobs, int n_jobs,
     const uint16_t* h_x_f16, // [N, D] FP16
-    uint16_t* h_y_f16,       // [N, D] FP16 output (written only for touched tokens, zeroed otherwise)
-    int N, int D, int F)
+    uint16_t* h_y_f16,       // [N, D] FP16 output
+    int N, int D, int F,
+    PrefillCPUScratch& sc)
 {
     if (n_jobs <= 0) return;
-    // 1. Find unique touched tokens so we only quantize/write what's actually needed
-    std::vector<uint8_t> touched(N, 0);
-    std::vector<int> touched_list;
-    touched_list.reserve(N);
+    if ((int)sc.touched.size() < N) sc.touched.resize(N, 0);
+    else std::memset(sc.touched.data(), 0, N);
+    sc.touched_list.clear();
+    sc.job_m_off.resize(n_jobs + 1);
+
     int total_m_all = 0;
-    std::vector<int> job_m_off(n_jobs + 1, 0);
     for (int j = 0; j < n_jobs; ++j) {
-        job_m_off[j] = total_m_all;
+        sc.job_m_off[j] = total_m_all;
         total_m_all += jobs[j].m;
         for (int r = 0; r < jobs[j].m; ++r) {
             int t = jobs[j].tok_ids[r];
-            if (!touched[t]) { touched[t] = 1; touched_list.push_back(t); }
+            if (!sc.touched[t]) { sc.touched[t] = 1; sc.touched_list.push_back(t); }
         }
     }
-    job_m_off[n_jobs] = total_m_all;
+    sc.job_m_off[n_jobs] = total_m_all;
 
     int nb_d = D >> 8;
     int nb_f = F >> 8;
-    std::vector<block_q8_K> x_q8k((size_t)N * nb_d);
-    std::vector<float>      act_f32((size_t)total_m_all * F);
-    std::vector<block_q8_K> act_q8k((size_t)total_m_all * nb_f);
+    if (sc.x_q8k.size()   < (size_t)N * nb_d)           sc.x_q8k.resize((size_t)N * nb_d);
+    if (sc.act_f32.size() < (size_t)total_m_all * F)    sc.act_f32.resize((size_t)total_m_all * F);
+    if (sc.act_q8k.size() < (size_t)total_m_all * nb_f) sc.act_q8k.resize((size_t)total_m_all * nb_f);
+    if (sc.y_f32.size()   < (size_t)N * D)              sc.y_f32.resize((size_t)N * D);
 
-    // Phase 0a: F16C -> F32 -> Q8_K for touched tokens
+    // Phase 0a: F16C -> F32 -> Q8_K for touched tokens + zero only touched y_f32 rows (ZERO full-array memset!)
+    int n_touched = (int)sc.touched_list.size();
     #pragma omp parallel for schedule(static)
-    for (int ti = 0; ti < (int)touched_list.size(); ++ti) {
-        int t = touched_list[ti];
+    for (int ti = 0; ti < n_touched; ++ti) {
+        int t = sc.touched_list[ti];
         alignas(32) float tmp[2048];
         const uint16_t* src = h_x_f16 + (size_t)t * D;
         for (int i = 0; i < D; i += 8) {
             __m128i h8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
             _mm256_store_ps(tmp + i, _mm256_cvtph_ps(h8));
         }
-        quantize_row_q8_K(tmp, x_q8k.data() + (size_t)t * nb_d, D);
+        quantize_row_q8_K(tmp, sc.x_q8k.data() + (size_t)t * nb_d, D);
+        std::memset(sc.y_f32.data() + (size_t)t * D, 0, (size_t)D * sizeof(float));
     }
 
     // Phase 0b: Gate + Up + SwiGLU across all (n_jobs * F) rows
@@ -554,18 +569,18 @@ static inline void run_prefill_cold_experts(
         size_t u_rb = ggml_row_bytes(job.up_type, D);
         const uint8_t* gp = job.h_gate + (size_t)row * g_rb;
         const uint8_t* up = job.h_up   + (size_t)row * u_rb;
-        int moff = job_m_off[j];
+        int moff = sc.job_m_off[j];
         for (int r0 = 0; r0 < job.m; r0 += 4) {
             int cnt = (r0 + 4 <= job.m) ? 4 : (job.m - r0);
             const block_q8_K* xptrs[4];
-            for (int c = 0; c < cnt; ++c) xptrs[c] = x_q8k.data() + (size_t)job.tok_ids[r0 + c] * nb_d;
+            for (int c = 0; c < cnt; ++c) xptrs[c] = sc.x_q8k.data() + (size_t)job.tok_ids[r0 + c] * nb_d;
             float gv[4], uv[4];
             if (cnt == 1)      { dot_dispatch_multi<1>(gp, job.gate_type, xptrs, D, gv); dot_dispatch_multi<1>(up, job.up_type, xptrs, D, uv); }
             else if (cnt == 2) { dot_dispatch_multi<2>(gp, job.gate_type, xptrs, D, gv); dot_dispatch_multi<2>(up, job.up_type, xptrs, D, uv); }
             else if (cnt == 3) { dot_dispatch_multi<3>(gp, job.gate_type, xptrs, D, gv); dot_dispatch_multi<3>(up, job.up_type, xptrs, D, uv); }
             else               { dot_dispatch_multi<4>(gp, job.gate_type, xptrs, D, gv); dot_dispatch_multi<4>(up, job.up_type, xptrs, D, uv); }
             for (int c = 0; c < cnt; ++c) {
-                act_f32[(size_t)(moff + r0 + c) * F + row] = silu_cpu(gv[c]) * uv[c];
+                sc.act_f32[(size_t)(moff + r0 + c) * F + row] = silu_cpu(gv[c]) * uv[c];
             }
         }
     }
@@ -573,40 +588,43 @@ static inline void run_prefill_cold_experts(
     // Phase 0c: Quantize activations -> Q8_K
     #pragma omp parallel for schedule(static)
     for (int a = 0; a < total_m_all; ++a) {
-        quantize_row_q8_K(act_f32.data() + (size_t)a * F, act_q8k.data() + (size_t)a * nb_f, F);
+        quantize_row_q8_K(sc.act_f32.data() + (size_t)a * F, sc.act_q8k.data() + (size_t)a * nb_f, F);
     }
 
     // Phase 1: Down projection parallelized over disjoint 32-col chunks of D (ZERO atomics/contention!)
-    std::memset(h_y_f16, 0, (size_t)N * D * sizeof(uint16_t));
-    std::vector<float> y_f32((size_t)N * D, 0.0f);
+    // Zero untouched rows in h_y_f16 in parallel
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < N; ++t) {
+        if (!sc.touched[t]) std::memset(h_y_f16 + (size_t)t * D, 0, (size_t)D * sizeof(uint16_t));
+    }
     #pragma omp parallel for schedule(dynamic, 1)
     for (int d0 = 0; d0 < D; d0 += 32) {
         int d1 = (d0 + 32 < D) ? (d0 + 32) : D;
         for (int j = 0; j < n_jobs; ++j) {
             const auto& job = jobs[j];
             size_t d_rb = ggml_row_bytes(job.down_type, F);
-            int moff = job_m_off[j];
+            int moff = sc.job_m_off[j];
             for (int d = d0; d < d1; ++d) {
                 const uint8_t* dp = job.h_down + (size_t)d * d_rb;
                 for (int r0 = 0; r0 < job.m; r0 += 4) {
                     int cnt = (r0 + 4 <= job.m) ? 4 : (job.m - r0);
                     const block_q8_K* aptrs[4];
-                    for (int c = 0; c < cnt; ++c) aptrs[c] = act_q8k.data() + (size_t)(moff + r0 + c) * nb_f;
+                    for (int c = 0; c < cnt; ++c) aptrs[c] = sc.act_q8k.data() + (size_t)(moff + r0 + c) * nb_f;
                     float v[4];
                     if (cnt == 1)      dot_dispatch_multi<1>(dp, job.down_type, aptrs, F, v);
                     else if (cnt == 2) dot_dispatch_multi<2>(dp, job.down_type, aptrs, F, v);
                     else if (cnt == 3) dot_dispatch_multi<3>(dp, job.down_type, aptrs, F, v);
                     else               dot_dispatch_multi<4>(dp, job.down_type, aptrs, F, v);
                     for (int c = 0; c < cnt; ++c) {
-                        y_f32[(size_t)job.tok_ids[r0 + c] * D + d] += job.weights[r0 + c] * v[c];
+                        sc.y_f32[(size_t)job.tok_ids[r0 + c] * D + d] += job.weights[r0 + c] * v[c];
                     }
                 }
             }
         }
         // Convert [d0..d1) of touched tokens to FP16 via F16C
-        for (int ti = 0; ti < (int)touched_list.size(); ++ti) {
-            int t = touched_list[ti];
-            const float* src = y_f32.data() + (size_t)t * D + d0;
+        for (int ti = 0; ti < n_touched; ++ti) {
+            int t = sc.touched_list[ti];
+            const float* src = sc.y_f32.data() + (size_t)t * D + d0;
             uint16_t* dst    = h_y_f16 + (size_t)t * D + d0;
             for (int d = 0; d < d1 - d0; d += 8) {
                 __m256 vf = _mm256_loadu_ps(src + d);
