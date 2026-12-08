@@ -705,6 +705,79 @@ __global__ void gdn_post_norm_gate_f16_z16_kernel(
 // ============================================================================
 // v1.4 Chunk-64 WY-Transform Tensor-Core GDN Prefill (4x faster than sequential FMA!)
 // ============================================================================
+// v1.6 Fused gdn_prep_qkv + gdn_wy_pack_chunk64: ZERO d_qn/d_kn/d_bd VRAM roundtrip, ZERO expf/logf roundtrip!
+// Grid: dim3(32, nc), Block: 128
+__global__ void gdn_prep_wy_pack_chunk64_fused_kernel(
+    const float* __restrict__ qkv_all,  // [B, 8192]
+    const float* __restrict__ ba_all,   // [B, 64]
+    const float* __restrict__ ssm_dt,   // [32]
+    const float* __restrict__ ssm_a,    // [32]
+    __half* __restrict__ Q_c,           // [nc, 32, 64, 128]
+    __half* __restrict__ K_c,           // [nc, 32, 64, 128]
+    __half* __restrict__ V_c,           // [nc, 32, 64, 128]
+    __half* __restrict__ K_dec,         // [nc, 32, 64, 128]
+    float*  __restrict__ G_c,           // [nc, 32, 64]
+    float*  __restrict__ beta_c,        // [nc, 32, 64]
+    int nc, float eps)
+{
+    int hv  = blockIdx.x;  // 0..31
+    int c   = blockIdx.y;  // 0..nc-1
+    int hk  = hv & 15;
+    int tid = threadIdx.x; // 0..127
+    int lane = tid & 31, wid = tid >> 5;
+
+    __shared__ float s_G[64];
+    __shared__ float s_b[64];
+    __shared__ float sq[4], sk[4];
+
+    if (tid == 0) {
+        float acc = 0.0f;
+        float dt_h = ssm_dt[hv];
+        float a_h  = ssm_a[hv];
+        for (int i = 0; i < 64; ++i) {
+            int t = c * 64 + i;
+            const float* ba = ba_all + (size_t)t * 64;
+            float beta = sigmoid_f(ba[hv]);
+            float g    = softplus_f(ba[32 + hv] + dt_h) * a_h; // directly log(decay), no expf+logf!
+            acc += g;
+            s_G[i] = acc;
+            s_b[i] = beta;
+        }
+    }
+    __syncthreads();
+
+    size_t chunk_id = (size_t)c * 32 + hv;
+    if (tid < 64) {
+        G_c[chunk_id * 64 + tid]    = s_G[tid];
+        beta_c[chunk_id * 64 + tid] = s_b[tid];
+    }
+    float G_last = s_G[63];
+    size_t base_off = chunk_id * 64 * 128;
+    const float inv_sqrt128 = rsqrtf(128.0f);
+
+    for (int i = 0; i < 64; ++i) {
+        int t = c * 64 + i;
+        const float* qkv = qkv_all + (size_t)t * 8192;
+        float qv = qkv[hk * 128 + tid];
+        float kv = qkv[2048 + hk * 128 + tid];
+        float vv = qkv[4096 + hv * 128 + tid];
+        float q2 = warp_reduce_sum(qv * qv);
+        float k2 = warp_reduce_sum(kv * kv);
+        if (lane == 0) { sq[wid] = q2; sk[wid] = k2; }
+        __syncthreads();
+        float qs = rsqrtf(sq[0] + sq[1] + sq[2] + sq[3] + eps) * inv_sqrt128;
+        float ks = rsqrtf(sk[0] + sk[1] + sk[2] + sk[3] + eps);
+        float qn = qv * qs;
+        float kn = kv * ks;
+        float kd = kn * expf(G_last - s_G[i]);
+        size_t o = base_off + (size_t)i * 128 + tid;
+        Q_c[o]   = __float2half(qn);
+        K_c[o]   = __float2half(kn);
+        V_c[o]   = __float2half(vv);
+        K_dec[o] = __float2half(kd);
+    }
+}
+
 // 1. Pack Q, K, V into [n_chunks, 32, 64, 128] FP16 + compute cumulative log-decay G[n_chunks, 32, 64] & K_dec
 // Grid: dim3(32, n_chunks), Block: 128
 __global__ void gdn_wy_pack_chunk64_kernel(

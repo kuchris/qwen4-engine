@@ -205,7 +205,9 @@ public:
     cudaEvent_t mtp_dma_done_event = nullptr;
     cudaEvent_t router_done_event = nullptr;
     static constexpr int PREFILL_PREFETCH_CAP = 128;
-    cudaEvent_t dma_slot_ev[4] = {nullptr, nullptr, nullptr, nullptr};
+    static constexpr int PREFILL_DMA_SLOTS = 4;
+    cudaEvent_t dma_slot_ev[PREFILL_DMA_SLOTS] = {};
+    cudaEvent_t dma_comp_ev[PREFILL_DMA_SLOTS] = {};
     cudaEvent_t prefetch_ev[PREFILL_PREFETCH_CAP] = {};
     cudaEvent_t prefill_layer_done_ev = nullptr;
     bool pending_bg_dma = false;
@@ -279,7 +281,7 @@ public:
     // Hybrid CPU-Miss & Layer-First Prefill reusable buffers
     float*   h_cur_pinned     = nullptr; // [8 * 2048]
     float*   h_cpu_out_pinned = nullptr; // [8 * 2048]
-    uint8_t* d_prefill_exp[4] = {nullptr, nullptr, nullptr, nullptr};
+    uint8_t* d_prefill_exp[PREFILL_DMA_SLOTS] = {};
     // Persistent Layer-First Prefill VRAM staging (GPU-resident res_hc + Zero-Copy MMQ Q8_1 scratch!)
     int         pf_vram_cap       = 0;
     float*      d_pf_res_hc_all   = nullptr; // [pf_vram_cap, 8192]
@@ -420,7 +422,10 @@ public:
         if (dma_done_event) cudaEventDestroy(dma_done_event);
         if (mtp_dma_done_event) cudaEventDestroy(mtp_dma_done_event);
         if (router_done_event) cudaEventDestroy(router_done_event);
-        for (int i = 0; i < 4; ++i) if (dma_slot_ev[i]) cudaEventDestroy(dma_slot_ev[i]);
+        for (int i = 0; i < PREFILL_DMA_SLOTS; ++i) {
+            if (dma_slot_ev[i]) cudaEventDestroy(dma_slot_ev[i]);
+            if (dma_comp_ev[i]) cudaEventDestroy(dma_comp_ev[i]);
+        }
         for (int i = 0; i < PREFILL_PREFETCH_CAP; ++i) if (prefetch_ev[i]) cudaEventDestroy(prefetch_ev[i]);
         if (prefill_layer_done_ev) cudaEventDestroy(prefill_layer_done_ev);
         if (compute_stream) cudaStreamDestroy(compute_stream);
@@ -449,7 +454,10 @@ public:
         CUDA_CHECK(cudaEventCreateWithFlags(&dma_done_event, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&mtp_dma_done_event, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&router_done_event, cudaEventDisableTiming));
-        for (int i = 0; i < 4; ++i) CUDA_CHECK(cudaEventCreateWithFlags(&dma_slot_ev[i], cudaEventDisableTiming));
+        for (int i = 0; i < PREFILL_DMA_SLOTS; ++i) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&dma_slot_ev[i], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&dma_comp_ev[i], cudaEventDisableTiming));
+        }
         for (int i = 0; i < PREFILL_PREFETCH_CAP; ++i) CUDA_CHECK(cudaEventCreateWithFlags(&prefetch_ev[i], cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&prefill_layer_done_ev, cudaEventDisableTiming));
         CUBLAS_CHECK(cublasCreate(&cublas));
@@ -765,7 +773,7 @@ public:
         d_tok_idx       = (int*)alloc_gpu(B * 8 * sizeof(int));
         d_tok_w         = (float*)alloc_gpu(B * 8 * sizeof(float));
         d_logits        = (float*)alloc_gpu((size_t)(MAX_SPEC_K + 1) * cfg.n_vocab * sizeof(float));
-        for (int i = 0; i < 4; ++i) d_prefill_exp[i] = (uint8_t*)alloc_gpu(2300000);
+        for (int i = 0; i < PREFILL_DMA_SLOTS; ++i) d_prefill_exp[i] = (uint8_t*)alloc_gpu(2300000);
         d_pf_exp_in_q8_1  = (block_q8_1*)alloc_gpu((size_t)MAX_PREFILL_BATCH * (cfg.n_embd >> 5) * sizeof(block_q8_1));
         d_pf_exp_act_q8_1 = (block_q8_1*)alloc_gpu((size_t)MAX_PREFILL_BATCH * (cfg.n_ff_exp >> 5) * sizeof(block_q8_1));
 
@@ -1637,9 +1645,6 @@ private:
                     float* d_qn = d_q;
                     float* d_kn = d_q + (size_t)B * 2048;
                     float* d_bd = d_q_gate;
-                    gdn_prep_qkv_kernel<<<dim3(32, B), 128, 0, compute_stream>>>(
-                        d_qkv_conv, d_ba, (const float*)L.ssm_dt.d_ptr, (const float*)L.ssm_a.d_ptr,
-                        d_qn, d_kn, d_bd, B, cfg.rms_eps);
                     int nc = B >> 6; // number of full 64-token WY chunks (4 when B=256)
                     if (nc > 0) {
                         int n_tot_c = nc * 32;
@@ -1660,8 +1665,10 @@ private:
                         float*  G_c     = reinterpret_cast<float*>(O_intra + (size_t)32 * 64 * 128);
                         float*  beta_c  = G_c     + (size_t)n_tot_c * 64;
 
-                        gdn_wy_pack_chunk64_kernel<<<dim3(32, nc), 128, 0, compute_stream>>>(
-                            d_qn, d_kn, d_qkv_conv, d_bd, Q_c, K_c, V_c, K_dec, G_c, beta_c, nc);
+                        // v1.6 Fused prep+pack: eliminates d_qn/d_kn/d_bd VRAM roundtrip & expf/logf!
+                        gdn_prep_wy_pack_chunk64_fused_kernel<<<dim3(32, nc), 128, 0, compute_stream>>>(
+                            d_qkv_conv, d_ba, (const float*)L.ssm_dt.d_ptr, (const float*)L.ssm_a.d_ptr,
+                            Q_c, K_c, V_c, K_dec, G_c, beta_c, nc, cfg.rms_eps);
 
                         CUBLAS_CHECK(cublasGemmStridedBatchedEx(
                             cublas, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 128,
@@ -1723,9 +1730,12 @@ private:
                     int rem_b = B & 63;
                     if (rem_b > 0) {
                         int b0 = nc << 6;
+                        gdn_prep_qkv_kernel<<<dim3(32, rem_b), 128, 0, compute_stream>>>(
+                            d_qkv_conv + (size_t)b0 * 8192, d_ba + (size_t)b0 * 64,
+                            (const float*)L.ssm_dt.d_ptr, (const float*)L.ssm_a.d_ptr,
+                            d_qn, d_kn, d_bd, rem_b, cfg.rms_eps);
                         gated_delta_net_prefill_2sync_kernel<<<32, 512, 0, compute_stream>>>(
-                            d_qn + (size_t)b0 * 16 * 128, d_kn + (size_t)b0 * 16 * 128,
-                            d_qkv_conv + (size_t)b0 * 8192, d_bd + (size_t)b0 * 32 * 2,
+                            d_qn, d_kn, d_qkv_conv + (size_t)b0 * 8192, d_bd,
                             d_ssm_state + ssm_off, d_attn_out, rem_b);
                         gdn_post_norm_gate_f16_z16_kernel<<<dim3(32, rem_b), 128, 0, compute_stream>>>(
                             d_attn_out, d_qkvz_f16 + (size_t)b0 * 12288, (const float*)L.ssm_norm.d_ptr,
@@ -1917,6 +1927,7 @@ private:
                 cold_list.swap(gpu_cold_rem);
             }
 
+            // Interleave [cold, ready, cold, ready, ...] uniformly + early DMA kickoff BEFORE CPU index packing!
             std::vector<int> active_exps;
             std::vector<const uint8_t*> cached_ptr;
             active_exps.reserve(ready_list.size() + cold_list.size());
@@ -1939,19 +1950,19 @@ private:
             CUDA_CHECK(cudaMemcpyAsync(d_pf_tok_idx, h_pf_tok_idx_pin, (size_t)pack_cnt * sizeof(int),   cudaMemcpyHostToDevice, compute_stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pf_tok_w,   h_pf_tok_w_pin,   (size_t)pack_cnt * sizeof(float), cudaMemcpyHostToDevice, compute_stream));
 
+            // 4-slot async PCIe DMA ring: kick off after index H2D so compute_stream never stalls on PCIe H2D engine!
             size_t exp_bytes = em.gate_bytes + em.up_bytes + em.down_bytes;
             size_t gate_rb = ggml_row_bytes(em.gate_type, D);
             size_t up_rb   = ggml_row_bytes(em.up_type,   D);
             size_t down_rb = ggml_row_bytes(em.down_type, F);
 
-            // 4-slot async PCIe DMA ring: pre-queue up to 2 cold experts ahead for zero DMA bubbles!
             std::vector<int> cold_indices;
             cold_indices.reserve(cold_list.size());
             for (size_t i = 0; i < active_exps.size(); ++i) if (cached_ptr[i] == nullptr) cold_indices.push_back((int)i);
             size_t next_cold_q = 0;
             auto queue_next_cold = [&]() {
                 if (next_cold_q < cold_indices.size()) {
-                    int slot = (int)(next_cold_q & 3);
+                    int slot = (int)(next_cold_q & (PREFILL_DMA_SLOTS - 1));
                     int e = active_exps[cold_indices[next_cold_q]];
                     CUDA_CHECK(cudaMemcpyAsync(d_prefill_exp[slot],
                                                expert_cache.get_host_expert(il, e),
@@ -1960,15 +1971,15 @@ private:
                     next_cold_q++;
                 }
             };
-            queue_next_cold();
-            queue_next_cold();
+            for (int q = 0; q < 2; ++q) queue_next_cold();
+
             size_t cold_consumed = 0;
 
             for (size_t idx = 0; idx < active_exps.size(); ++idx) {
                 int e = active_exps[idx];
                 const uint8_t* d_base = cached_ptr[idx];
                 if (!d_base) {
-                    int slot = (int)(cold_consumed & 3);
+                    int slot = (int)(cold_consumed & (PREFILL_DMA_SLOTS - 1));
                     CUDA_CHECK(cudaStreamWaitEvent(compute_stream, dma_slot_ev[slot], 0));
                     d_base = d_prefill_exp[slot];
                     cold_consumed++;
