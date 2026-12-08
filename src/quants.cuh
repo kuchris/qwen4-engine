@@ -1901,6 +1901,17 @@ __global__ void swiglu_split_to_fp16_kernel(const float* __restrict__ gu, __half
     out_f16[(size_t)t * F + col] = __float2half((g / (1.0f + expf(-g))) * u);
 }
 
+// FP16-input Fused SwiGLU for Ada 2x-rate CUBLAS_COMPUTE_16F Tensor Cores!
+__global__ void swiglu_split_f16_to_f16_kernel(const __half* __restrict__ gu, __half* __restrict__ out_f16, int m, int F) {
+    int col = blockIdx.x * 256 + threadIdx.x;
+    int t   = blockIdx.y;
+    if (col >= F || t >= m) return;
+    const __half* row = gu + (size_t)t * (2 * F);
+    float g = __half2float(row[col]);
+    float u = __half2float(row[F + col]);
+    out_f16[(size_t)t * F + col] = __float2half((g / (1.0f + expf(-g))) * u);
+}
+
 inline void launch_gemm(cublasHandle_t cublas, const void* d_W, GGMLType type,
                         const float* d_X, float* d_Y, __half* d_W_fp16, __half* d_X_fp16,
                         int B, int N, int K, float scale = 1.0f, bool accum = false, cudaStream_t stream = 0,

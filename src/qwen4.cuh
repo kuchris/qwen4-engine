@@ -287,12 +287,19 @@ public:
     float*      d_pf_bo_all       = nullptr; // [pf_vram_cap, 2048]
     int*        d_pf_tok_idx      = nullptr; // [pf_vram_cap * 8]
     float*      d_pf_tok_w        = nullptr; // [pf_vram_cap * 8]
+    int*        h_pf_tok_idx_pin  = nullptr; // pinned host staging for zero-stall async H2D!
+    float*      h_pf_tok_w_pin    = nullptr;
+    int*        h_pf_rtr_ids_pin  = nullptr; // pinned host staging for async router D2H!
+    float*      h_pf_rtr_ws_pin   = nullptr;
+    __half*     h_pf_cur_f16_pin  = nullptr; // pinned host staging for Hybrid CPU/GPU prefill!
+    __half*     h_pf_cpu_out_f16_pin = nullptr;
     block_q8_1* d_pf_exp_in_q8_1  = nullptr; // [MAX_PREFILL_BATCH * (2048 / 32)]
     block_q8_1* d_pf_exp_act_q8_1 = nullptr; // [MAX_PREFILL_BATCH * (512 / 32)]
 
     // cuBLAS FP16 scratch
     __half* d_W_fp16 = nullptr;
     __half* d_X_fp16 = nullptr;
+    uint8_t* d_gdn_wy_scratch = nullptr; // 22 MB scratch for Chunk-64 Tensor-Core WY GDN prefill!
 
     // Batched FP32 activation buffers
     float* d_res_hc = nullptr;
@@ -389,6 +396,12 @@ public:
         if (d_pf_bo_all)  cudaFree(d_pf_bo_all);
         if (d_pf_tok_idx) cudaFree(d_pf_tok_idx);
         if (d_pf_tok_w)   cudaFree(d_pf_tok_w);
+        if (h_pf_tok_idx_pin) cudaFreeHost(h_pf_tok_idx_pin);
+        if (h_pf_tok_w_pin)   cudaFreeHost(h_pf_tok_w_pin);
+        if (h_pf_rtr_ids_pin) cudaFreeHost(h_pf_rtr_ids_pin);
+        if (h_pf_rtr_ws_pin)  cudaFreeHost(h_pf_rtr_ws_pin);
+        if (h_pf_cur_f16_pin) cudaFreeHost(h_pf_cur_f16_pin);
+        if (h_pf_cpu_out_f16_pin) cudaFreeHost(h_pf_cpu_out_f16_pin);
         if (h_ple_emb_pinned) cudaFreeHost(h_ple_emb_pinned);
         if (h_tok_emb_pinned) cudaFreeHost(h_tok_emb_pinned);
         if (h_top_ids) cudaFreeHost(h_top_ids);
@@ -699,6 +712,7 @@ public:
         int hc_dim = cfg.hc_mult * cfg.n_embd;
         d_W_fp16 = (__half*)alloc_gpu((size_t)(2048 * 12288 + 256 * 2048) * sizeof(__half));
         d_X_fp16 = (__half*)alloc_gpu((size_t)8640 * 2048 * sizeof(__half));
+        d_gdn_wy_scratch = (uint8_t*)alloc_gpu(22ULL * 1024 * 1024);
         if (dflash.loaded) {
             dflash.ext_W_fp16 = d_W_fp16;
             dflash.ext_X_fp16 = d_X_fp16;
@@ -1385,6 +1399,12 @@ private:
         if (d_pf_bo_all)     cudaFree(d_pf_bo_all);
         if (d_pf_tok_idx)    cudaFree(d_pf_tok_idx);
         if (d_pf_tok_w)      cudaFree(d_pf_tok_w);
+        if (h_pf_tok_idx_pin) cudaFreeHost(h_pf_tok_idx_pin);
+        if (h_pf_tok_w_pin)   cudaFreeHost(h_pf_tok_w_pin);
+        if (h_pf_rtr_ids_pin) cudaFreeHost(h_pf_rtr_ids_pin);
+        if (h_pf_rtr_ws_pin)  cudaFreeHost(h_pf_rtr_ws_pin);
+        if (h_pf_cur_f16_pin) cudaFreeHost(h_pf_cur_f16_pin);
+        if (h_pf_cpu_out_f16_pin) cudaFreeHost(h_pf_cpu_out_f16_pin);
         pf_vram_cap = N;
         CUDA_CHECK(cudaMalloc(&d_pf_res_hc_all, (size_t)N * cfg.hc_mult * cfg.n_embd * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_pf_inject_all, (size_t)N * cfg.hc_mult * sizeof(float)));
@@ -1392,6 +1412,12 @@ private:
         CUDA_CHECK(cudaMalloc(&d_pf_bo_all,     (size_t)N * cfg.n_embd * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_pf_tok_idx,    (size_t)N * 8 * sizeof(int)));
         CUDA_CHECK(cudaMalloc(&d_pf_tok_w,      (size_t)N * 8 * sizeof(float)));
+        CUDA_CHECK(cudaMallocHost(&h_pf_tok_idx_pin, (size_t)N * 8 * sizeof(int)));
+        CUDA_CHECK(cudaMallocHost(&h_pf_tok_w_pin,   (size_t)N * 8 * sizeof(float)));
+        CUDA_CHECK(cudaMallocHost(&h_pf_rtr_ids_pin, (size_t)N * 8 * sizeof(int)));
+        CUDA_CHECK(cudaMallocHost(&h_pf_rtr_ws_pin,  (size_t)N * 8 * sizeof(float)));
+        CUDA_CHECK(cudaMallocHost(&h_pf_cur_f16_pin, (size_t)N * cfg.n_embd * sizeof(__half)));
+        CUDA_CHECK(cudaMallocHost(&h_pf_cpu_out_f16_pin, (size_t)N * cfg.n_embd * sizeof(__half)));
     }
 
     const __half* dequant_tensor_to_fp16(const GPUTensor& W, __half* dst, int N_out, int K_in) {
@@ -1582,53 +1608,142 @@ private:
                 const __half* W_qkvz = dequant_tensor_to_fp16(L.attn_qkv_gate, d_W_fp16, 12288, D);
                 const __half* W_ba   = dequant_tensor_to_fp16(L.ssm_beta_alpha, d_W_fp16 + (size_t)12288 * D, 64, D);
                 __half* d_gdn_out_f16 = reinterpret_cast<__half*>(d_pf_bo_all);
+                __half* d_qkvz_f16    = reinterpret_cast<__half*>(d_qkvz);
+                __half one_h = __float2half(1.0f), zero_h = __float2half(0.0f);
 
                 for (int off = 0; off < N; off += MAX_PREFILL_BATCH) {
                     int B = std::min(MAX_PREFILL_BATCH, N - off);
                     const __half* X_sub = d_X_fp16 + (size_t)off * D;
                     CUBLAS_CHECK(cublasGemmEx(
                         cublas, CUBLAS_OP_T, CUBLAS_OP_N, 12288, B, D,
-                        &one_f, W_qkvz, CUDA_R_16F, D, X_sub, CUDA_R_16F, D,
-                        &zero_f, d_qkvz, CUDA_R_32F, 12288,
-                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                        &one_h, W_qkvz, CUDA_R_16F, D, X_sub, CUDA_R_16F, D,
+                        &zero_h, d_qkvz_f16, CUDA_R_16F, 12288,
+                        CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                     CUBLAS_CHECK(cublasGemmEx(
                         cublas, CUBLAS_OP_T, CUBLAS_OP_N, 64, B, D,
                         &one_f, W_ba, CUDA_R_16F, D, X_sub, CUDA_R_16F, D,
                         &zero_f, d_ba, CUDA_R_32F, 64,
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                    ssm_conv1d_silu_batched_kernel<<<8192 / 256, 256, 0, compute_stream>>>(
-                        d_qkvz, d_conv_state + conv_off, (const float*)L.ssm_conv1d.d_ptr, d_qkv_conv, B, 8192);
-                    // 2-barrier pure-FMA GDN prefill (reuses d_q [B,4096], d_q_gate [B,4096], d_attn_out [B,4096] as scratch!)
+                    ssm_conv1d_silu_batched_f16_kernel<<<8192 / 256, 256, 0, compute_stream>>>(
+                        d_qkvz_f16, d_conv_state + conv_off, (const float*)L.ssm_conv1d.d_ptr, d_qkv_conv, B, 8192);
                     float* d_qn = d_q;
                     float* d_kn = d_q + (size_t)B * 2048;
                     float* d_bd = d_q_gate;
                     gdn_prep_qkv_kernel<<<dim3(32, B), 128, 0, compute_stream>>>(
                         d_qkv_conv, d_ba, (const float*)L.ssm_dt.d_ptr, (const float*)L.ssm_a.d_ptr,
                         d_qn, d_kn, d_bd, B, cfg.rms_eps);
-                    gated_delta_net_prefill_2sync_kernel<<<32, 512, 0, compute_stream>>>(
-                        d_qn, d_kn, d_qkv_conv, d_bd, d_ssm_state + ssm_off, d_attn_out, B);
-                    gdn_post_norm_gate_f16_kernel<<<dim3(32, B), 128, 0, compute_stream>>>(
-                        d_attn_out, d_qkvz, (const float*)L.ssm_norm.d_ptr,
-                        d_gdn_out_f16 + (size_t)off * 4096, B, cfg.rms_eps);
+                    int nc = B >> 6; // number of full 64-token WY chunks (4 when B=256)
+                    if (nc > 0) {
+                        int n_tot_c = nc * 32;
+                        __half* Q_c     = reinterpret_cast<__half*>(d_gdn_wy_scratch);
+                        __half* K_c     = Q_c     + (size_t)n_tot_c * 64 * 128;
+                        __half* V_c     = K_c     + (size_t)n_tot_c * 64 * 128;
+                        __half* K_dec   = V_c     + (size_t)n_tot_c * 64 * 128;
+                        __half* W_c     = K_dec   + (size_t)n_tot_c * 64 * 128;
+                        __half* U_c     = W_c     + (size_t)n_tot_c * 64 * 128;
+                        __half* KK_c    = U_c     + (size_t)n_tot_c * 64 * 128;
+                        __half* QK_c    = KK_c    + (size_t)n_tot_c * 64 * 64;
+                        __half* T_bg    = QK_c    + (size_t)n_tot_c * 64 * 64;
+                        __half* T_b     = T_bg    + (size_t)n_tot_c * 64 * 64;
+                        __half* M_c     = T_b     + (size_t)n_tot_c * 64 * 64;
+                        __half* S_f16   = M_c     + (size_t)n_tot_c * 64 * 64;
+                        __half* O_inter = S_f16   + (size_t)32 * 128 * 128;
+                        __half* O_intra = O_inter + (size_t)32 * 64 * 128;
+                        float*  G_c     = reinterpret_cast<float*>(O_intra + (size_t)32 * 64 * 128);
+                        float*  beta_c  = G_c     + (size_t)n_tot_c * 64;
+
+                        gdn_wy_pack_chunk64_kernel<<<dim3(32, nc), 128, 0, compute_stream>>>(
+                            d_qn, d_kn, d_qkv_conv, d_bd, Q_c, K_c, V_c, K_dec, G_c, beta_c, nc);
+
+                        CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+                            cublas, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 128,
+                            &one_h, K_c, CUDA_R_16F, 128, 64 * 128, K_c, CUDA_R_16F, 128, 64 * 128,
+                            &zero_h, KK_c, CUDA_R_16F, 64, 64 * 64, n_tot_c,
+                            CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                        CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+                            cublas, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 128,
+                            &one_h, K_c, CUDA_R_16F, 128, 64 * 128, Q_c, CUDA_R_16F, 128, 64 * 128,
+                            &zero_h, QK_c, CUDA_R_16F, 64, 64 * 64, n_tot_c,
+                            CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+                        gdn_wy_inv_mask64_kernel<<<n_tot_c, 64, 0, compute_stream>>>(
+                            KK_c, QK_c, G_c, beta_c, T_bg, T_b, M_c);
+
+                        CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+                            cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, 64, 64,
+                            &one_h, K_c, CUDA_R_16F, 128, 64 * 128, T_bg, CUDA_R_16F, 64, 64 * 64,
+                            &zero_h, W_c, CUDA_R_16F, 128, 64 * 128, n_tot_c,
+                            CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                        CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+                            cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, 64, 64,
+                            &one_h, V_c, CUDA_R_16F, 128, 64 * 128, T_b, CUDA_R_16F, 64, 64 * 64,
+                            &zero_h, U_c, CUDA_R_16F, 128, 64 * 128, n_tot_c,
+                            CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+                        __half neg_one_h = __float2half(-1.0f);
+                        float* S_cur = d_ssm_state + ssm_off;
+                        for (int c = 0; c < nc; ++c) {
+                            size_t h_off = (size_t)c * 32 * 64 * 128;
+                            size_t m_off = (size_t)c * 32 * 64 * 64;
+                            const float* G_sub = G_c + (size_t)c * 32 * 64;
+                            gdn_wy_prep_state_f16_and_decay_kernel<<<32, 256, 0, compute_stream>>>(S_cur, S_f16, G_sub);
+                            CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+                                cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, 64, 128,
+                                &neg_one_h, S_f16, CUDA_R_16F, 128, 128 * 128, W_c + h_off, CUDA_R_16F, 128, 64 * 128,
+                                &one_h, U_c + h_off, CUDA_R_16F, 128, 64 * 128, 32,
+                                CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                            CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+                                cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, 64, 128,
+                                &one_h, S_f16, CUDA_R_16F, 128, 128 * 128, Q_c + h_off, CUDA_R_16F, 128, 64 * 128,
+                                &zero_h, O_inter, CUDA_R_16F, 128, 64 * 128, 32,
+                                CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                            CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+                                cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, 64, 64,
+                                &one_h, U_c + h_off, CUDA_R_16F, 128, 64 * 128, M_c + m_off, CUDA_R_16F, 64, 64 * 64,
+                                &zero_h, O_intra, CUDA_R_16F, 128, 64 * 128, 32,
+                                CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                            gdn_wy_finalize_chunk64_kernel<<<dim3(32, 64), 128, 0, compute_stream>>>(
+                                O_inter, O_intra, G_sub, d_qkvz_f16 + (size_t)(c * 64) * 12288,
+                                (const float*)L.ssm_norm.d_ptr, d_gdn_out_f16 + (size_t)(off + c * 64) * 4096, cfg.rms_eps);
+                            CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+                                cublas, CUBLAS_OP_N, CUBLAS_OP_T, 128, 128, 64,
+                                &one_f, U_c + h_off, CUDA_R_16F, 128, 64 * 128, K_dec + h_off, CUDA_R_16F, 128, 64 * 128,
+                                &one_f, S_cur, CUDA_R_32F, 128, 128 * 128, 32,
+                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                        }
+                    }
+                    int rem_b = B & 63;
+                    if (rem_b > 0) {
+                        int b0 = nc << 6;
+                        gated_delta_net_prefill_2sync_kernel<<<32, 512, 0, compute_stream>>>(
+                            d_qn + (size_t)b0 * 16 * 128, d_kn + (size_t)b0 * 16 * 128,
+                            d_qkv_conv + (size_t)b0 * 8192, d_bd + (size_t)b0 * 32 * 2,
+                            d_ssm_state + ssm_off, d_attn_out, rem_b);
+                        gdn_post_norm_gate_f16_z16_kernel<<<dim3(32, rem_b), 128, 0, compute_stream>>>(
+                            d_attn_out, d_qkvz_f16 + (size_t)b0 * 12288, (const float*)L.ssm_norm.d_ptr,
+                            d_gdn_out_f16 + (size_t)(off + b0) * 4096, rem_b, cfg.rms_eps);
+                    }
                 }
 
                 const __half* W_out = dequant_tensor_to_fp16(L.ssm_out, d_W_fp16, D, 4096);
+                __half* d_cur_f16 = reinterpret_cast<__half*>(d_pf_cur_all);
                 CUBLAS_CHECK(cublasGemmEx(
                     cublas, CUBLAS_OP_T, CUBLAS_OP_N, D, N, 4096,
-                    &one_f, W_out, CUDA_R_16F, 4096, d_gdn_out_f16, CUDA_R_16F, 4096,
-                    &zero_f, d_pf_cur_all, CUDA_R_32F, D,
-                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                hc_combine_batched_kernel<<<dim3(D / 256, N), 256, 0, compute_stream>>>(
-                    d_pf_res_hc_all, d_pf_cur_all, d_pf_inject_all, N, D, hc);
+                    &one_h, W_out, CUDA_R_16F, 4096, d_gdn_out_f16, CUDA_R_16F, 4096,
+                    &zero_h, d_cur_f16, CUDA_R_16F, D,
+                    CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                hc_combine_batched_f16_kernel<<<dim3(D / 256, N), 256, 0, compute_stream>>>(
+                    d_pf_res_hc_all, d_cur_f16, d_pf_inject_all, N, D, hc);
             } else {
-                // Hoisted QSA prefill: K/V projected ONCE for all N tokens + stored to KV, attn_output projected ONCE for all N tokens!
+                // Hoisted QSA prefill: K/V/Q/O ALL hoisted 1x per layer! (KV_TILE=512 fits alongside 33.5MB W_q in 51MB d_W_fp16!)
                 int q_idx = layer_to_qsa_idx[il];
                 int kv_dim = cfg.n_head_kv * cfg.head_dim;
+                __half one_h = __float2half(1.0f), zero_h = __float2half(0.0f);
                 f32_to_fp16_kernel<<<((size_t)N * D + 255) / 256, 256, 0, compute_stream>>>(d_pf_cur_all, d_X_fp16, (size_t)N * D);
                 const __half* W_k = dequant_tensor_to_fp16(L.attn_k, d_W_fp16, kv_dim, D);
                 const __half* W_v = dequant_tensor_to_fp16(L.attn_v, d_W_fp16 + (size_t)kv_dim * D, kv_dim, D);
-                float* d_k_all = reinterpret_cast<float*>(d_W_fp16 + (size_t)2 * kv_dim * D);       // [N, 512] = 9 MB
-                float* d_v_all = d_k_all + (size_t)N * kv_dim;                                      // [N, 512] = 9 MB
+                float* d_k_all = reinterpret_cast<float*>(d_W_fp16 + (size_t)2 * kv_dim * D);
+                float* d_v_all = d_k_all + (size_t)N * kv_dim;
                 CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, kv_dim, N, D, &one_f, W_k, CUDA_R_16F, D, d_X_fp16, CUDA_R_16F, D, &zero_f, d_k_all, CUDA_R_32F, kv_dim, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                 CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, kv_dim, N, D, &one_f, W_v, CUDA_R_16F, D, d_X_fp16, CUDA_R_16F, D, &zero_f, d_v_all, CUDA_R_32F, kv_dim, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                 rms_norm_kernel<<<N * cfg.n_head_kv, 256, 0, compute_stream>>>(d_k_all, (const float*)L.attn_k_norm.d_ptr, d_k_all, cfg.head_dim, cfg.rms_eps, 1, 1);
@@ -1638,31 +1753,33 @@ private:
                 else if (kv_fmt == KVFormat::SEAL2) store_kv_paged_seal2_batched_kernel<<<dim3(cfg.n_head_kv, N), cfg.head_dim, 0, compute_stream>>>(d_k_all, d_v_all, d_kv_pages, q_idx, pos0_base, N, cfg.n_head_kv, cfg.head_dim);
                 else                                store_kv_paged_int8_batched_kernel<<<dim3(cfg.n_head_kv, N), cfg.head_dim, 0, compute_stream>>>(d_k_all, d_v_all, d_kv_pages, q_idx, pos0_base, N, cfg.n_head_kv, cfg.head_dim);
 
-                __half* d_qsa_out_f16 = reinterpret_cast<__half*>(d_pf_bo_all); // [N, 4096] FP16
+                // Hoist W_q ONCE per QSA layer (33.55 MB at offset 0 of d_W_fp16; QSA scratch lives at +34 MB..47.3 MB!)
+                const __half* W_q = dequant_tensor_to_fp16(L.attn_q, d_W_fp16, 8192, D);
+                __half* d_qsa_out_f16 = reinterpret_cast<__half*>(d_pf_bo_all);
+                __half* d_q_full_f16  = reinterpret_cast<__half*>(d_q_full);
                 float kq_scale = 1.0f / sqrtf((float)cfg.head_dim);
                 for (int off = 0; off < N; off += MAX_PREFILL_BATCH) {
                     int B = std::min(MAX_PREFILL_BATCH, N - off);
                     int pos0 = pos0_base + off;
-                    const __half* W_q = dequant_tensor_to_fp16(L.attn_q, d_W_fp16, 8192, D);
-                    CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, 8192, B, D, &one_f, W_q, CUDA_R_16F, D, d_X_fp16 + (size_t)off * D, CUDA_R_16F, D, &zero_f, d_q_full, CUDA_R_32F, 8192, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                    split_q_gate_batched_kernel<<<dim3(4096 / 256, B), 256, 0, compute_stream>>>(d_q_full, d_q, d_q_gate, B, cfg.n_head, cfg.head_dim);
+                    CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, 8192, B, D, &one_h, W_q, CUDA_R_16F, D, d_X_fp16 + (size_t)off * D, CUDA_R_16F, D, &zero_h, d_q_full_f16, CUDA_R_16F, 8192, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    split_q_gate_batched_f16_kernel<<<dim3(4096 / 256, B), 256, 0, compute_stream>>>(d_q_full_f16, d_q, d_q_gate, B, cfg.n_head, cfg.head_dim);
                     rms_norm_kernel<<<B * cfg.n_head, 256, 0, compute_stream>>>(d_q, (const float*)L.attn_q_norm.d_ptr, d_q, cfg.head_dim, cfg.rms_eps, 1, 1);
                     rope_neox_partial_batched_kernel<<<dim3(cfg.n_head, B), cfg.rope_dim / 2, 0, compute_stream>>>(d_q, B, cfg.n_head, cfg.head_dim, cfg.rope_dim, pos0, cfg.rope_freq_base);
 
-                    // Tiled FP16 Tensor-Core QSA Prefill over Paged KV
                     constexpr int KV_TILE = 1024;
                     int M = B * 8, S = pos0 + B;
-                    uint8_t* scratch     = reinterpret_cast<uint8_t*>(d_W_fp16);
-                    __half* d_q_tc       = reinterpret_cast<__half*>(scratch);
-                    float*  d_scores     = reinterpret_cast<float*>(scratch + 4ULL * 1024 * 1024);
-                    __half* d_probs_fp16 = reinterpret_cast<__half*>(scratch + 16ULL * 1024 * 1024);
-                    float*  d_o_acc      = reinterpret_cast<float*>(scratch + 24ULL * 1024 * 1024);
-                    float*  d_o_tile     = reinterpret_cast<float*>(scratch + 28ULL * 1024 * 1024);
-                    float*  d_m_row      = reinterpret_cast<float*>(scratch + 32ULL * 1024 * 1024);
-                    float*  d_l_row      = d_m_row + 4096;
-                    float*  d_alpha_row  = d_l_row + 4096;
-                    __half* d_K_tile     = reinterpret_cast<__half*>(scratch + 34ULL * 1024 * 1024);
-                    __half* d_V_tile     = reinterpret_cast<__half*>(scratch + 36ULL * 1024 * 1024);
+                    uint8_t* scratch      = reinterpret_cast<uint8_t*>(d_W_fp16) + 34ULL * 1024 * 1024;
+                    __half* d_q_tc        = reinterpret_cast<__half*>(scratch);                          // 2.0 MB
+                    __half* d_scores_f16  = reinterpret_cast<__half*>(scratch + 2ULL * 1024 * 1024);     // 4.0 MB (2048*1024*2)
+                    __half* d_probs_fp16  = reinterpret_cast<__half*>(scratch + 6ULL * 1024 * 1024);     // 4.0 MB
+                    float*  d_o_acc       = reinterpret_cast<float*>(scratch + 10ULL * 1024 * 1024);     // 2.0 MB
+                    __half* d_o_tile_f16  = reinterpret_cast<__half*>(scratch + 12ULL * 1024 * 1024);    // 1.0 MB
+                    float*  d_m_row       = reinterpret_cast<float*>(scratch + 13ULL * 1024 * 1024);
+                    float*  d_l_row       = d_m_row + 4096;
+                    float*  d_alpha_row   = d_l_row + 4096;
+                    __half* d_K_tile      = reinterpret_cast<__half*>(scratch + 13ULL * 1024 * 1024 + 65536); // 0.5 MB
+                    __half* d_V_tile      = d_K_tile + (size_t)KV_TILE * 256;                                 // 0.5 MB (ends @ 48.1 MB < 51.3 MB!)
+                    __half kq_scale_h     = __float2half(kq_scale);
 
                     repack_q_for_tc_kernel<<<dim3(16, B), 256, 0, compute_stream>>>(d_q, d_q_tc, B);
                     for (int hkv = 0; hkv < 2; ++hkv) {
@@ -1676,23 +1793,27 @@ private:
                             else if (kv_fmt == KVFormat::TQ4)   dequant_kv_tile_paged_tq4_to_fp16_kernel<<<T, 256, 0, compute_stream>>>(d_kv_pages, q_idx, d_K_tile, d_V_tile, t0, T, hkv, 2, 256);
                             else if (kv_fmt == KVFormat::SEAL2) dequant_kv_tile_paged_seal2_to_fp16_kernel<<<T, 256, 0, compute_stream>>>(d_kv_pages, q_idx, d_K_tile, d_V_tile, t0, T, hkv, 2, 256);
                             else                                dequant_kv_tile_paged_int8_to_fp16_kernel<<<T, 256, 0, compute_stream>>>(d_kv_pages, q_idx, d_K_tile, d_V_tile, t0, T, hkv, 2, 256);
-                            CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, T, M, 256, &kq_scale, d_K_tile, CUDA_R_16F, 256, Q_h, CUDA_R_16F, 256, &zero_f, d_scores, CUDA_R_32F, T, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                            flash_prefill_softmax_tile_kernel<<<M, 256, 0, compute_stream>>>(d_scores, d_probs_fp16, d_m_row, d_l_row, d_alpha_row, pos0, t0, T);
-                            CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 256, M, T, &one_f, d_V_tile, CUDA_R_16F, 256, d_probs_fp16, CUDA_R_16F, T, &zero_f, d_o_tile, CUDA_R_32F, 256, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                            flash_prefill_accum_o_kernel<<<M, 256, 0, compute_stream>>>(d_o_acc, d_o_tile, d_alpha_row, M);
+                            CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, T, M, 256, &kq_scale_h, d_K_tile, CUDA_R_16F, 256, Q_h, CUDA_R_16F, 256, &zero_h, d_scores_f16, CUDA_R_16F, T, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                            flash_prefill_softmax_tile_f16_kernel<<<M, 256, 0, compute_stream>>>(d_scores_f16, d_probs_fp16, d_m_row, d_l_row, d_alpha_row, pos0, t0, T);
+                            CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 256, M, T, &one_h, d_V_tile, CUDA_R_16F, 256, d_probs_fp16, CUDA_R_16F, T, &zero_h, d_o_tile_f16, CUDA_R_16F, 256, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                            flash_prefill_accum_o_f16_kernel<<<M, 256, 0, compute_stream>>>(d_o_acc, d_o_tile_f16, d_alpha_row, M);
                         }
-                        flash_prefill_finalize_o_kernel<<<M, 256, 0, compute_stream>>>(d_o_acc, d_l_row, d_q_gate, d_attn_out, B, hkv);
+                        flash_prefill_finalize_o_f16_kernel<<<M, 256, 0, compute_stream>>>(d_o_acc, d_l_row, d_q_gate, d_qsa_out_f16 + (size_t)off * 4096, B, hkv);
                     }
-                    f32_to_fp16_kernel<<<((size_t)B * 4096 + 255) / 256, 256, 0, compute_stream>>>(d_attn_out, d_qsa_out_f16 + (size_t)off * 4096, (size_t)B * 4096);
                 }
                 const __half* W_o = dequant_tensor_to_fp16(L.attn_output, d_W_fp16, D, 4096);
-                CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, D, N, 4096, &one_f, W_o, CUDA_R_16F, 4096, d_qsa_out_f16, CUDA_R_16F, 4096, &zero_f, d_pf_cur_all, CUDA_R_32F, D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                hc_combine_batched_kernel<<<dim3(D / 256, N), 256, 0, compute_stream>>>(d_pf_res_hc_all, d_pf_cur_all, d_pf_inject_all, N, D, hc);
+                __half* d_cur_f16 = reinterpret_cast<__half*>(d_pf_cur_all);
+                CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, D, N, 4096, &one_h, W_o, CUDA_R_16F, 4096, d_qsa_out_f16, CUDA_R_16F, 4096, &zero_h, d_cur_f16, CUDA_R_16F, D, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                hc_combine_batched_f16_kernel<<<dim3(D / 256, N), 256, 0, compute_stream>>>(d_pf_res_hc_all, d_cur_f16, d_pf_inject_all, N, D, hc);
             }
 
-            // Stage 3: Full-N hc_ffn_mix + Full-N Router + Full-N Shared Expert (1x dequant per layer, ZERO mid-syncs!)
+            // Stage 3: Full-N hc_ffn_mix + Full-N Router (pinned async D2H!) + Full-N Ada 2x-rate FP16 Shared Expert!
             hc_mix_full_n(d_pf_res_hc_all, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, d_pf_cur_all, d_pf_inject_all, N);
             f32_to_fp16_kernel<<<((size_t)N * D + 255) / 256, 256, 0, compute_stream>>>(d_pf_cur_all, d_X_fp16, (size_t)N * D);
+            if (N >= 256 && N <= 4608) {
+                CUDA_CHECK(cudaMemcpyAsync(h_pf_cur_f16_pin, d_X_fp16, (size_t)N * D * sizeof(__half),
+                                           cudaMemcpyDeviceToHost, compute_stream));
+            }
 
             float* d_rtr_logits = reinterpret_cast<float*>(d_W_fp16);
             const __half* W_rtr = dequant_tensor_to_fp16(L.ffn_gate_inp, d_W_fp16 + (size_t)N * cfg.n_expert * 2, cfg.n_expert, D);
@@ -1702,25 +1823,27 @@ private:
                 &zero_f, d_rtr_logits, CUDA_R_32F, cfg.n_expert,
                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
             moe_router_top8_batched_kernel<<<N, 256, 0, compute_stream>>>(d_rtr_logits, N, cfg.n_expert, d_pf_tok_idx, d_pf_tok_w);
-            CUDA_CHECK(cudaMemcpyAsync(h_ids_all.data(), d_pf_tok_idx, (size_t)N * 8 * sizeof(int),   cudaMemcpyDeviceToHost, compute_stream));
-            CUDA_CHECK(cudaMemcpyAsync(h_ws_all.data(),  d_pf_tok_w,   (size_t)N * 8 * sizeof(float), cudaMemcpyDeviceToHost, compute_stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_pf_rtr_ids_pin, d_pf_tok_idx, (size_t)N * 8 * sizeof(int),   cudaMemcpyDeviceToHost, compute_stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_pf_rtr_ws_pin,  d_pf_tok_w,   (size_t)N * 8 * sizeof(float), cudaMemcpyDeviceToHost, compute_stream));
 
             int Fs = cfg.n_ff_shexp;
+            __half one_sh = __float2half(1.0f), zero_sh = __float2half(0.0f);
             __half* W_sh_g = d_W_fp16;
             __half* W_sh_u = W_sh_g + (size_t)Fs * D;
             __half* W_sh_d = W_sh_u + (size_t)Fs * D;
-            float*  d_sh_g = reinterpret_cast<float*>(W_sh_d + (size_t)D * Fs);
-            float*  d_sh_u = d_sh_g + (size_t)N * Fs;
-            __half* d_sh_a = reinterpret_cast<__half*>(d_sh_u + (size_t)N * Fs);
+            __half* d_sh_g = W_sh_d + (size_t)D * Fs;
+            __half* d_sh_u = d_sh_g + (size_t)N * Fs;
+            __half* d_sh_a = d_sh_g; // in-place SwiGLU -> d_sh_o fits in [15.1..50.5 MB] < 51.3 MB!
+            __half* d_sh_o = d_sh_u;
             const __half* pWg = dequant_tensor_to_fp16(L.ffn_gate_shexp, W_sh_g, Fs, D);
             const __half* pWu = dequant_tensor_to_fp16(L.ffn_up_shexp,   W_sh_u, Fs, D);
             const __half* pWd = dequant_tensor_to_fp16(L.ffn_down_shexp, W_sh_d, D, Fs);
-            CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, Fs, N, D, &one_f, pWg, CUDA_R_16F, D, d_X_fp16, CUDA_R_16F, D, &zero_f, d_sh_g, CUDA_R_32F, Fs, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-            CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, Fs, N, D, &one_f, pWu, CUDA_R_16F, D, d_X_fp16, CUDA_R_16F, D, &zero_f, d_sh_u, CUDA_R_32F, Fs, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-            swiglu_to_fp16_kernel<<<((size_t)N * Fs + 255) / 256, 256, 0, compute_stream>>>(d_sh_g, d_sh_u, d_sh_a, (size_t)N * Fs);
-            CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, D, N, Fs, &one_f, pWd, CUDA_R_16F, Fs, d_sh_a, CUDA_R_16F, Fs, &zero_f, d_pf_bo_all, CUDA_R_32F, D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-            scale_gated_shexp_inplace_kernel<<<N, 256, 0, compute_stream>>>(
-                d_pf_bo_all, d_pf_cur_all, (const float*)L.ffn_gate_inp_shexp.d_ptr, N, D);
+            CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, Fs, N, D, &one_sh, pWg, CUDA_R_16F, D, d_X_fp16, CUDA_R_16F, D, &zero_sh, d_sh_g, CUDA_R_16F, Fs, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, Fs, N, D, &one_sh, pWu, CUDA_R_16F, D, d_X_fp16, CUDA_R_16F, D, &zero_sh, d_sh_u, CUDA_R_16F, Fs, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            swiglu_f16_to_fp16_kernel<<<((size_t)N * Fs + 255) / 256, 256, 0, compute_stream>>>(d_sh_g, d_sh_u, d_sh_a, (size_t)N * Fs);
+            CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, D, N, Fs, &one_sh, pWd, CUDA_R_16F, Fs, d_sh_a, CUDA_R_16F, Fs, &zero_sh, d_sh_o, CUDA_R_16F, D, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            scale_gated_shexp_f16_to_f32_kernel<<<N, 256, 0, compute_stream>>>(
+                d_sh_o, d_pf_bo_all, d_pf_cur_all, (const float*)L.ffn_gate_inp_shexp.d_ptr, N, D);
 
             CUDA_CHECK(cudaStreamSynchronize(compute_stream));
             auto t_pf1 = std::chrono::steady_clock::now();
@@ -1732,8 +1855,8 @@ private:
             active_raw.reserve(256);
             for (int t = 0; t < N; ++t) {
                 for (int k = 0; k < 8; ++k) {
-                    int e = h_ids_all[t * 8 + k];
-                    float w = h_ws_all[t * 8 + k];
+                    int e = h_pf_rtr_ids_pin[t * 8 + k];
+                    float w = h_pf_rtr_ws_pin[t * 8 + k];
                     if (exp_toks[e].empty()) active_raw.push_back(e);
                     exp_toks[e].push_back(t);
                     exp_ws[e].push_back(w);
@@ -1756,28 +1879,53 @@ private:
                     cold_list.push_back(e);
                 }
             }
+            const auto& em = expert_cache.layer_meta[il];
+            // Hybrid CPU/GPU Prefill: offload smallest cold experts (m <= thresh) to idle 24-core AVX-VNNI CPU (64 GB/s DDR5)!
+            std::vector<cpu_moe::PrefillColdJob> cpu_cold_jobs;
+            if (N >= 256 && N <= 4608 && cold_list.size() >= 16) {
+                std::sort(cold_list.begin(), cold_list.end(),
+                          [&](int a, int b) { return exp_toks[a].size() < exp_toks[b].size(); });
+                int max_cpu_exps = (N <= 2048) ? 72 : 48;
+                int max_cpu_m    = (N <= 2048) ? 24 : 36;
+                std::vector<int> gpu_cold_rem;
+                gpu_cold_rem.reserve(cold_list.size());
+                for (int e : cold_list) {
+                    if ((int)cpu_cold_jobs.size() < max_cpu_exps && (int)exp_toks[e].size() <= max_cpu_m) {
+                        const uint8_t* hb = expert_cache.get_host_expert(il, e);
+                        cpu_cold_jobs.push_back({
+                            hb, hb + em.gate_bytes, hb + em.gate_bytes + em.up_bytes,
+                            em.gate_type, em.up_type, em.down_type,
+                            exp_toks[e].data(), exp_ws[e].data(), (int)exp_toks[e].size()
+                        });
+                    } else {
+                        gpu_cold_rem.push_back(e);
+                    }
+                }
+                cold_list.swap(gpu_cold_rem);
+            }
+
             std::vector<int> active_exps;
             std::vector<const uint8_t*> cached_ptr;
-            active_exps.reserve(active_raw.size());
-            cached_ptr.reserve(active_raw.size());
+            active_exps.reserve(ready_list.size() + cold_list.size());
+            cached_ptr.reserve(ready_list.size() + cold_list.size());
             size_t ci = 0, ki = 0;
             while (ci < cold_list.size() || ki < ready_list.size()) {
                 if (ci < cold_list.size())  { active_exps.push_back(cold_list[ci]);        cached_ptr.push_back(nullptr);            ci++; }
                 if (ki < ready_list.size()) { active_exps.push_back(ready_list[ki].first); cached_ptr.push_back(ready_list[ki].second); ki++; }
             }
 
-            std::vector<int>   packed_idx; packed_idx.reserve((size_t)N * 8);
-            std::vector<float> packed_w;   packed_w.reserve((size_t)N * 8);
+            int pack_cnt = 0;
             int exp_pack_off[256];
             for (int e : active_exps) {
-                exp_pack_off[e] = (int)packed_idx.size();
-                packed_idx.insert(packed_idx.end(), exp_toks[e].begin(), exp_toks[e].end());
-                packed_w.insert(packed_w.end(),     exp_ws[e].begin(),   exp_ws[e].end());
+                exp_pack_off[e] = pack_cnt;
+                int em_sz = (int)exp_toks[e].size();
+                std::memcpy(h_pf_tok_idx_pin + pack_cnt, exp_toks[e].data(), em_sz * sizeof(int));
+                std::memcpy(h_pf_tok_w_pin   + pack_cnt, exp_ws[e].data(),   em_sz * sizeof(float));
+                pack_cnt += em_sz;
             }
-            CUDA_CHECK(cudaMemcpyAsync(d_pf_tok_idx, packed_idx.data(), packed_idx.size() * sizeof(int),   cudaMemcpyHostToDevice, compute_stream));
-            CUDA_CHECK(cudaMemcpyAsync(d_pf_tok_w,   packed_w.data(),   packed_w.size()   * sizeof(float), cudaMemcpyHostToDevice, compute_stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_pf_tok_idx, h_pf_tok_idx_pin, (size_t)pack_cnt * sizeof(int),   cudaMemcpyHostToDevice, compute_stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_pf_tok_w,   h_pf_tok_w_pin,   (size_t)pack_cnt * sizeof(float), cudaMemcpyHostToDevice, compute_stream));
 
-            const auto& em = expert_cache.layer_meta[il];
             size_t exp_bytes = em.gate_bytes + em.up_bytes + em.down_bytes;
             size_t gate_rb = ggml_row_bytes(em.gate_type, D);
             size_t up_rb   = ggml_row_bytes(em.up_type,   D);
@@ -1822,13 +1970,36 @@ private:
                 int total_m = (int)exp_toks[e].size();
                 int base_off = exp_pack_off[e];
 
+                // Hoist expert dequantization OUTSIDE the batch loop (1x per expert instead of 3-5x on hot experts!)
+                // Uses 6.3 MB of our 51 MB d_W_fp16 scratch: [0..2*F*D) = gate+up, [2*F*D..3*F*D) = down
+                bool use_tc_hoisted = (total_m > 32 && em.gate_type == em.up_type);
+                __half* d_W_gu_f16 = d_W_fp16;
+                __half* d_W_dn_f16 = d_W_fp16 + (size_t)(2 * F) * D;
+                if (use_tc_hoisted) {
+                    size_t total_gu = (size_t)(2 * F) * D;
+                    if (em.gate_type == GGMLType::IQ4_XS)
+                        dequant_iq4_xs_fp16_kernel<<<((total_gu >> 8) + 3) / 4, 128, 0, compute_stream>>>((const block_iq4_xs*)d_gate, d_W_gu_f16, total_gu >> 8);
+                    else if (em.gate_type == GGMLType::Q4_K)
+                        dequant_q4_k_fp16_kernel<<<((total_gu >> 8) + 3) / 4, 128, 0, compute_stream>>>((const block_q4_K*)d_gate, d_W_gu_f16, total_gu >> 8);
+                    else
+                        dequant_q5_k_fp16_kernel<<<((total_gu >> 8) + 3) / 4, 128, 0, compute_stream>>>((const block_q5_K*)d_gate, d_W_gu_f16, total_gu >> 8);
+
+                    size_t total_dn = (size_t)D * F;
+                    if (em.down_type == GGMLType::IQ4_XS)
+                        dequant_iq4_xs_fp16_kernel<<<((total_dn >> 8) + 3) / 4, 128, 0, compute_stream>>>((const block_iq4_xs*)d_down, d_W_dn_f16, total_dn >> 8);
+                    else if (em.down_type == GGMLType::Q4_K)
+                        dequant_q4_k_fp16_kernel<<<((total_dn >> 8) + 3) / 4, 128, 0, compute_stream>>>((const block_q4_K*)d_down, d_W_dn_f16, total_dn >> 8);
+                    else
+                        dequant_q5_k_fp16_kernel<<<((total_dn >> 8) + 3) / 4, 128, 0, compute_stream>>>((const block_q5_K*)d_down, d_W_dn_f16, total_dn >> 8);
+                }
+
                 for (int off = 0; off < total_m; off += MAX_PREFILL_BATCH) {
                     int m = std::min(MAX_PREFILL_BATCH, total_m - off);
                     const int*   d_idx_ptr = d_pf_tok_idx + base_off + off;
                     const float* d_w_ptr   = d_pf_tok_w   + base_off + off;
 
-                    if (m <= 32) {
-                        // Zero-Copy MMQ Prefill for small m <= 32 (bandwidth-bound: ZERO d_W_fp16 roundtrip!)
+                    if (total_m <= 32) {
+                        // Zero-Copy MMQ Prefill for small total_m <= 32 (bandwidth-bound: ZERO d_W_fp16 roundtrip!)
                         int nb_in = m * (D >> 5);
                         gather_quantize_q8_1_kernel<<<(nb_in + 3) / 4, 128, 0, compute_stream>>>(
                             d_pf_cur_all, d_idx_ptr, d_pf_exp_in_q8_1, m, D);
@@ -1838,47 +2009,33 @@ private:
                         mmq_expert_down_scatter_kernel<<<dim3(D / 8, (m + 7) / 8), 256, 0, compute_stream>>>(
                             d_down, d_pf_exp_act_q8_1, d_idx_ptr, d_w_ptr, d_pf_bo_all,
                             em.down_type, down_rb, m, D, F);
-                    } else {
-                        // Fused-GU FP16 Tensor-Core path for large m > 32 (compute-bound: 150+ TFLOPS Tensor Cores!)
+                    } else if (use_tc_hoisted) {
+                        // Ada 2x-rate FP16 Tensor-Core path (CUBLAS_COMPUTE_16F + hoisted 1x dequant!)
                         gather_rows_f16_kernel<<<dim3(D / 256, m), 256, 0, compute_stream>>>(
                             d_pf_cur_all, d_idx_ptr, d_X_fp16, m, D);
-                        float one_f = 1.0f, zero_f = 0.0f;
-                        // gate and up are contiguous in d_base -> single dequant + single 2x-taller Tensor Core GEMM!
-                        if (em.gate_type == em.up_type) {
-                            size_t total_gu = (size_t)(2 * F) * D;
-                            if (em.gate_type == GGMLType::IQ4_XS)
-                                dequant_iq4_xs_fp16_kernel<<<((total_gu >> 8) + 3) / 4, 128, 0, compute_stream>>>((const block_iq4_xs*)d_gate, d_W_fp16, total_gu >> 8);
-                            else if (em.gate_type == GGMLType::Q4_K)
-                                dequant_q4_k_fp16_kernel<<<((total_gu >> 8) + 3) / 4, 128, 0, compute_stream>>>((const block_q4_K*)d_gate, d_W_fp16, total_gu >> 8);
-                            else
-                                dequant_q5_k_fp16_kernel<<<((total_gu >> 8) + 3) / 4, 128, 0, compute_stream>>>((const block_q5_K*)d_gate, d_W_fp16, total_gu >> 8);
-                            // Reuse d_q_full ([256, 8192] >= [256, 1024]) as d_exp_gu!
-                            CUBLAS_CHECK(cublasGemmEx(
-                                cublas, CUBLAS_OP_T, CUBLAS_OP_N, 2 * F, m, D,
-                                &one_f, d_W_fp16, CUDA_R_16F, D, d_X_fp16, CUDA_R_16F, D,
-                                &zero_f, d_q_full, CUDA_R_32F, 2 * F,
-                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                            swiglu_split_to_fp16_kernel<<<dim3(F / 256, m), 256, 0, compute_stream>>>(d_q_full, d_X_fp16, m, F);
-                        } else {
-                            // Fallback if gate/up types ever differ
-                            gather_rows_kernel<<<dim3(D / 256, m), 256, 0, compute_stream>>>(d_pf_cur_all, d_idx_ptr, d_exp_in, m, D);
-                            launch_gemm(cublas, d_gate, em.gate_type, d_exp_in, d_exp_gate, d_W_fp16, d_X_fp16, m, F, D, 1.0f, false, compute_stream);
-                            launch_gemm(cublas, d_up,   em.up_type,   d_exp_in, d_exp_up,   d_W_fp16, d_X_fp16, m, F, D, 1.0f, false, compute_stream);
-                            swiglu_kernel<<<((size_t)m * F + 255) / 256, 256, 0, compute_stream>>>(d_exp_gate, d_exp_up, d_exp_act, m * F);
-                            f32_to_fp16_kernel<<<((size_t)m * F + 255) / 256, 256, 0, compute_stream>>>(d_exp_act, d_X_fp16, (size_t)m * F);
-                        }
-                        size_t total_dn = (size_t)D * F;
-                        if (em.down_type == GGMLType::IQ4_XS)
-                            dequant_iq4_xs_fp16_kernel<<<((total_dn >> 8) + 3) / 4, 128, 0, compute_stream>>>((const block_iq4_xs*)d_down, d_W_fp16, total_dn >> 8);
-                        else if (em.down_type == GGMLType::Q4_K)
-                            dequant_q4_k_fp16_kernel<<<((total_dn >> 8) + 3) / 4, 128, 0, compute_stream>>>((const block_q4_K*)d_down, d_W_fp16, total_dn >> 8);
-                        else
-                            dequant_q5_k_fp16_kernel<<<((total_dn >> 8) + 3) / 4, 128, 0, compute_stream>>>((const block_q5_K*)d_down, d_W_fp16, total_dn >> 8);
+                        __half one_h = __float2half(1.0f), zero_h = __float2half(0.0f);
+                        __half* d_gu_f16  = reinterpret_cast<__half*>(d_q_full);
+                        __half* d_out_f16 = reinterpret_cast<__half*>(d_exp_out);
+                        CUBLAS_CHECK(cublasGemmEx(
+                            cublas, CUBLAS_OP_T, CUBLAS_OP_N, 2 * F, m, D,
+                            &one_h, d_W_gu_f16, CUDA_R_16F, D, d_X_fp16, CUDA_R_16F, D,
+                            &zero_h, d_gu_f16, CUDA_R_16F, 2 * F,
+                            CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                        swiglu_split_f16_to_f16_kernel<<<dim3(F / 256, m), 256, 0, compute_stream>>>(d_gu_f16, d_X_fp16, m, F);
                         CUBLAS_CHECK(cublasGemmEx(
                             cublas, CUBLAS_OP_T, CUBLAS_OP_N, D, m, F,
-                            &one_f, d_W_fp16, CUDA_R_16F, F, d_X_fp16, CUDA_R_16F, F,
-                            &zero_f, d_exp_out, CUDA_R_32F, D,
-                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                            &one_h, d_W_dn_f16, CUDA_R_16F, F, d_X_fp16, CUDA_R_16F, F,
+                            &zero_h, d_out_f16, CUDA_R_16F, D,
+                            CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                        scatter_add_weighted_f16_kernel<<<dim3(D / 256, m), 256, 0, compute_stream>>>(
+                            d_out_f16, d_idx_ptr, d_w_ptr, d_pf_bo_all, m, D);
+                    } else {
+                        // Fallback if gate/up types ever differ
+                        gather_rows_kernel<<<dim3(D / 256, m), 256, 0, compute_stream>>>(d_pf_cur_all, d_idx_ptr, d_exp_in, m, D);
+                        launch_gemm(cublas, d_gate, em.gate_type, d_exp_in, d_exp_gate, d_W_fp16, d_X_fp16, m, F, D, 1.0f, false, compute_stream);
+                        launch_gemm(cublas, d_up,   em.up_type,   d_exp_in, d_exp_up,   d_W_fp16, d_X_fp16, m, F, D, 1.0f, false, compute_stream);
+                        swiglu_kernel<<<((size_t)m * F + 255) / 256, 256, 0, compute_stream>>>(d_exp_gate, d_exp_up, d_exp_act, m * F);
+                        launch_gemm(cublas, d_down, em.down_type, d_exp_act, d_exp_out, d_W_fp16, d_X_fp16, m, D, F, 1.0f, false, compute_stream);
                         scatter_add_weighted_kernel<<<dim3(D / 256, m), 256, 0, compute_stream>>>(
                             d_exp_out, d_idx_ptr, d_w_ptr, d_pf_bo_all, m, D);
                     }
@@ -1887,11 +2044,25 @@ private:
 
             // Signal dma_stream that compute_stream is done reading d_prefetch_base for layer il!
             if (pf_prefetch_cap > 0) CUDA_CHECK(cudaEventRecord(prefill_layer_done_ev, compute_stream));
+            // Run CPU-offloaded cold experts IN PARALLEL with GPU's queued MoE + DMA work!
+            if (!cpu_cold_jobs.empty()) {
+                cpu_moe::run_prefill_cold_experts(
+                    cpu_cold_jobs.data(), (int)cpu_cold_jobs.size(),
+                    reinterpret_cast<const uint16_t*>(h_pf_cur_f16_pin),
+                    reinterpret_cast<uint16_t*>(h_pf_cpu_out_f16_pin),
+                    N, D, F);
+                CUDA_CHECK(cudaMemcpyAsync(d_X_fp16, h_pf_cpu_out_f16_pin, (size_t)N * D * sizeof(__half),
+                                           cudaMemcpyHostToDevice, compute_stream));
+                add_f16_to_f32_kernel<<<((size_t)N * D + 255) / 256, 256, 0, compute_stream>>>(
+                    d_pf_bo_all, d_X_fp16, (size_t)N * D);
+            }
             // GPU-side hc_combine directly into d_pf_res_hc_all (ZERO D2H/H2D, ZERO CPU OpenMP!)
             hc_combine_batched_kernel<<<dim3(D / 256, N), 256, 0, compute_stream>>>(
                 d_pf_res_hc_all, d_pf_bo_all, d_pf_inject_all, N, D, hc);
-            CUDA_CHECK(cudaStreamSynchronize(compute_stream));
-            pf_moe_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf1).count();
+            if (profile_steps) {
+                CUDA_CHECK(cudaStreamSynchronize(compute_stream));
+                pf_moe_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf1).count();
+            }
         }
         if (pf_prefetch_cap > 0) {
             CUDA_CHECK(cudaStreamSynchronize(dma_stream));

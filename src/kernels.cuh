@@ -237,6 +237,19 @@ __global__ void hc_combine_batched_kernel(float* __restrict__ res_hc, const floa
     }
 }
 
+__global__ void hc_combine_batched_f16_kernel(float* __restrict__ res_hc, const __half* __restrict__ block_out,
+                                              const float* __restrict__ inject, int B, int D, int hc) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    if (i >= D || b >= B) return;
+    float bv = __half2float(block_out[(size_t)b * D + i]);
+    float* rh = res_hc + (size_t)b * hc * D;
+    const float* inj = inject + (size_t)b * hc;
+    for (int c = 0; c < hc; ++c) {
+        rh[c * D + i] += bv * (2.0f * sigmoid_f(inj[c]));
+    }
+}
+
 // ============================================================================
 // PLE (Per-Layer N-gram Embedding) kernels — Batched
 // ============================================================================
@@ -356,6 +369,31 @@ __global__ void ssm_conv1d_silu_batched_kernel(
         }
     }
 
+    conv_state[0 * C + c] = s0;
+    conv_state[1 * C + c] = s1;
+    conv_state[2 * C + c] = s2;
+}
+
+__global__ void ssm_conv1d_silu_batched_f16_kernel(
+    const __half* __restrict__ qkvz,  // [B, 12288] FP16
+    float* __restrict__ conv_state,   // [3, 8192]
+    const float* __restrict__ w_conv, // [8192, 4]
+    float* __restrict__ qkv_out,      // [B, 8192]
+    int B, int C)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float s0 = conv_state[0 * C + c];
+    float s1 = conv_state[1 * C + c];
+    float s2 = conv_state[2 * C + c];
+    const float* wc = w_conv + c * 4;
+    float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+    for (int b = 0; b < B; ++b) {
+        float x = __half2float(qkvz[(size_t)b * 12288 + c]);
+        float y = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x;
+        s0 = s1; s1 = s2; s2 = x;
+        qkv_out[(size_t)b * C + c] = silu_f(y);
+    }
     conv_state[0 * C + c] = s0;
     conv_state[1 * C + c] = s1;
     conv_state[2 * C + c] = s2;
@@ -623,6 +661,196 @@ __global__ void gdn_post_norm_gate_f16_kernel(
     out_f16_all[off] = __float2half(ov * o_scale * ssm_norm[tid] * sigmoid_f(zv));
 }
 
+__global__ void gdn_post_norm_gate_f16_z16_kernel(
+    const float* __restrict__ o_raw_all,  // [B, 4096]
+    const __half* __restrict__ qkvz_all,  // [B, 12288] FP16 (z is at +8192)
+    const float* __restrict__ ssm_norm,   // [128]
+    __half* __restrict__ out_f16_all,     // [B, 4096]
+    int B, float eps)
+{
+    int hv  = blockIdx.x;
+    int b   = blockIdx.y;
+    int tid = threadIdx.x;
+    if (b >= B) return;
+    size_t off = (size_t)b * 4096 + hv * 128 + tid;
+    float ov = o_raw_all[off];
+    float o2 = warp_reduce_sum(ov * ov);
+    __shared__ float sm[4];
+    int lane = tid & 31, wid = tid >> 5;
+    if (lane == 0) sm[wid] = o2;
+    __syncthreads();
+    float o_scale = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) / 128.0f + eps);
+    float zv = __half2float(qkvz_all[(size_t)b * 12288 + 8192 + hv * 128 + tid]);
+    out_f16_all[off] = __float2half(ov * o_scale * ssm_norm[tid] * sigmoid_f(zv));
+}
+
+// ============================================================================
+// v1.4 Chunk-64 WY-Transform Tensor-Core GDN Prefill (4x faster than sequential FMA!)
+// ============================================================================
+// 1. Pack Q, K, V into [n_chunks, 32, 64, 128] FP16 + compute cumulative log-decay G[n_chunks, 32, 64] & K_dec
+// Grid: dim3(32, n_chunks), Block: 128
+__global__ void gdn_wy_pack_chunk64_kernel(
+    const float* __restrict__ q_norm_all, // [B, 16, 128]
+    const float* __restrict__ k_norm_all, // [B, 16, 128]
+    const float* __restrict__ qkv_all,    // [B, 8192] (v at +4096)
+    const float* __restrict__ bd_all,     // [B, 32, 2] (beta, decay)
+    __half* __restrict__ Q_c,             // [nc, 32, 64, 128]
+    __half* __restrict__ K_c,             // [nc, 32, 64, 128]
+    __half* __restrict__ V_c,             // [nc, 32, 64, 128]
+    __half* __restrict__ K_dec,           // [nc, 32, 64, 128]
+    float*  __restrict__ G_c,             // [nc, 32, 64]
+    float*  __restrict__ beta_c,          // [nc, 32, 64]
+    int nc)
+{
+    int hv  = blockIdx.x;  // 0..31
+    int c   = blockIdx.y;  // 0..nc-1
+    int hk  = hv & 15;
+    int tid = threadIdx.x; // 0..127
+
+    __shared__ float s_G[64];
+    __shared__ float s_b[64];
+    if (tid == 0) {
+        float acc = 0.0f;
+        for (int i = 0; i < 64; ++i) {
+            int t = c * 64 + i;
+            float beta  = bd_all[((size_t)t * 32 + hv) * 2 + 0];
+            float decay = bd_all[((size_t)t * 32 + hv) * 2 + 1];
+            acc += logf(fmaxf(decay, 1e-20f));
+            s_G[i] = acc;
+            s_b[i] = beta;
+        }
+    }
+    __syncthreads();
+
+    size_t chunk_id = (size_t)c * 32 + hv;
+    if (tid < 64) {
+        G_c[chunk_id * 64 + tid]    = s_G[tid];
+        beta_c[chunk_id * 64 + tid] = s_b[tid];
+    }
+    float G_last = s_G[63];
+    size_t base_off = chunk_id * 64 * 128;
+    for (int i = 0; i < 64; ++i) {
+        int t = c * 64 + i;
+        float qv = q_norm_all[((size_t)t * 16 + hk) * 128 + tid];
+        float kv = k_norm_all[((size_t)t * 16 + hk) * 128 + tid];
+        float vv = qkv_all[(size_t)t * 8192 + 4096 + hv * 128 + tid];
+        float kd = kv * expf(G_last - s_G[i]);
+        size_t o = base_off + (size_t)i * 128 + tid;
+        Q_c[o]   = __float2half(qv);
+        K_c[o]   = __float2half(kv);
+        V_c[o]   = __float2half(vv);
+        K_dec[o] = __float2half(kd);
+    }
+}
+
+// 2. Zero-Sync Column-Parallel (I + A)^-1 + Causal Decay Mask M_c in SMEM (< 3 us for all 128 chunks!)
+// Grid: 32 * nc, Block: 64 (thread j owns column j of T = (I + A)^-1!)
+__global__ void gdn_wy_inv_mask64_kernel(
+    const __half* __restrict__ KK,     // [32*nc, 64, 64]
+    const __half* __restrict__ QK,     // [32*nc, 64, 64]
+    const float*  __restrict__ G_c,    // [32*nc, 64]
+    const float*  __restrict__ beta_c, // [32*nc, 64]
+    __half* __restrict__ T_bg,         // [32*nc, 64, 64] = (I+A)^-1 * diag(beta * exp(G))
+    __half* __restrict__ T_b,          // [32*nc, 64, 64] = (I+A)^-1 * diag(beta)
+    __half* __restrict__ M_c)          // [32*nc, 64, 64] = causal exp(G[i]-G[j]) * QK[i,j]
+{
+    int cid = blockIdx.x;
+    int j   = threadIdx.x; // 0..63
+
+    __shared__ float s_A[64][65]; // padded to avoid bank conflicts
+    __shared__ float s_G[64];
+    __shared__ float s_b[64];
+
+    s_G[j] = G_c[(size_t)cid * 64 + j];
+    s_b[j] = beta_c[(size_t)cid * 64 + j];
+    __syncthreads();
+
+    const __half* kk_ptr = KK + (size_t)cid * 64 * 64;
+    const __half* qk_ptr = QK + (size_t)cid * 64 * 64;
+    __half* m_ptr        = M_c + (size_t)cid * 64 * 64;
+
+    // Build strict lower-triangular A[i, j] and causal M_c[i, j]
+    float Gj = s_G[j];
+    for (int i = 0; i < 64; ++i) {
+        float Gi = s_G[i];
+        if (j < i) {
+            float d_ij = expf(Gi - Gj);
+            s_A[i][j] = s_b[i] * d_ij * __half2float(kk_ptr[i * 64 + j]);
+            m_ptr[i * 64 + j] = __float2half(d_ij * __half2float(qk_ptr[i * 64 + j]));
+        } else if (j == i) {
+            s_A[i][j] = 0.0f;
+            m_ptr[i * 64 + j] = qk_ptr[i * 64 + j]; // exp(0) = 1
+        } else {
+            s_A[i][j] = 0.0f;
+            m_ptr[i * 64 + j] = __float2half(0.0f);
+        }
+    }
+    __syncthreads();
+
+    // Column-parallel forward substitution for T[:, j] = (I + A)^-1 e_j (ZERO syncthreads inside!)
+    float col_T[64];
+    for (int i = 0; i < 64; ++i) col_T[i] = 0.0f;
+    col_T[j] = 1.0f;
+    for (int i = j + 1; i < 64; ++i) {
+        float sum = 0.0f;
+        for (int k = j; k < i; ++k) sum += s_A[i][k] * col_T[k];
+        col_T[i] = -sum;
+    }
+
+    float bj  = s_b[j];
+    float bgj = bj * expf(Gj);
+    __half* tbg_ptr = T_bg + (size_t)cid * 64 * 64;
+    __half* tb_ptr  = T_b  + (size_t)cid * 64 * 64;
+    for (int i = 0; i < 64; ++i) {
+        tbg_ptr[i * 64 + j] = __float2half(col_T[i] * bgj);
+        tb_ptr[i * 64 + j]  = __float2half(col_T[i] * bj);
+    }
+}
+
+// 3. Fused Chunk-64 Output Combine + RMSNorm + Sigmoid(z) -> FP16 [64, 4096]
+// Grid: dim3(32, 64), Block: 128
+__global__ void gdn_wy_finalize_chunk64_kernel(
+    const __half* __restrict__ O_inter, // [32, 64, 128]
+    const __half* __restrict__ O_intra, // [32, 64, 128]
+    const float*  __restrict__ G_c,     // [32, 64] (for this chunk c)
+    const __half* __restrict__ qkvz_c,  // [64, 12288] FP16
+    const float*  __restrict__ ssm_norm,// [128]
+    __half* __restrict__ out_f16_c,     // [64, 4096] FP16
+    float eps)
+{
+    int hv  = blockIdx.x;  // 0..31
+    int i   = blockIdx.y;  // 0..63
+    int tid = threadIdx.x; // 0..127
+    size_t off_h = ((size_t)hv * 64 + i) * 128 + tid;
+    float ov = expf(G_c[hv * 64 + i]) * __half2float(O_inter[off_h]) + __half2float(O_intra[off_h]);
+    float o2 = warp_reduce_sum(ov * ov);
+    __shared__ float sm[4];
+    int lane = tid & 31, wid = tid >> 5;
+    if (lane == 0) sm[wid] = o2;
+    __syncthreads();
+    float o_scale = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) / 128.0f + eps);
+    float zv = __half2float(qkvz_c[(size_t)i * 12288 + 8192 + hv * 128 + tid]);
+    out_f16_c[(size_t)i * 4096 + hv * 128 + tid] = __float2half(ov * o_scale * ssm_norm[tid] * sigmoid_f(zv));
+}
+
+// 4. Convert S_all [32, 128, 128] F32 -> S_f16 AND decay S_all *= exp(G_last[hv]) in one pass!
+// Grid: 32, Block: 256
+__global__ void gdn_wy_prep_state_f16_and_decay_kernel(
+    float* __restrict__ S_all,        // [32, 16384]
+    __half* __restrict__ S_f16,       // [32, 16384]
+    const float* __restrict__ G_c)    // [32, 64]
+{
+    int hv = blockIdx.x;
+    float g_dec = expf(G_c[hv * 64 + 63]);
+    float* s_row  = S_all + (size_t)hv * 16384;
+    __half* h_row = S_f16 + (size_t)hv * 16384;
+    for (int i = threadIdx.x; i < 16384; i += 256) {
+        float v = s_row[i];
+        h_row[i] = __float2half(v);
+        s_row[i] = v * g_dec;
+    }
+}
+
 // MTP eh_concat: for each (b, c), eh_in[(b*hc + c), 0..4095] = [e_norm[b, 0..2047] | h_norm[b, c, 0..2047]]
 __global__ void mtp_eh_concat_kernel(const float* __restrict__ e_norm, const float* __restrict__ h_norm,
                                      float* __restrict__ eh_in, int B, int hc, int D) {
@@ -637,6 +865,11 @@ __global__ void mtp_eh_concat_kernel(const float* __restrict__ e_norm, const flo
 __global__ void add_vec_kernel(float* __restrict__ dst, const float* __restrict__ src, int N) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < N) dst[i] += src[i];
+}
+
+__global__ void add_f16_to_f32_kernel(float* __restrict__ dst, const __half* __restrict__ src, size_t N) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N) dst[i] += __half2float(src[i]);
 }
 
 __global__ void fp16_to_f32_copy_kernel(const __half* __restrict__ src, float* __restrict__ dst, size_t N) {
@@ -740,6 +973,56 @@ __global__ void split_q_gate_batched_kernel(const float* __restrict__ q_full, fl
     const float* src = q_full + (size_t)b * (2 * total);
     q_out[(size_t)b * total + idx]    = src[h * (2 * head_dim) + d];
     gate_out[(size_t)b * total + idx] = src[h * (2 * head_dim) + head_dim + d];
+}
+
+__global__ void split_q_gate_batched_f16_kernel(const __half* __restrict__ q_full, float* __restrict__ q_out,
+                                                float* __restrict__ gate_out, int B, int n_head, int head_dim) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    int total = n_head * head_dim;
+    if (idx >= total || b >= B) return;
+    int h = idx / head_dim;
+    int d = idx % head_dim;
+    const __half* src = q_full + (size_t)b * (2 * total);
+    q_out[(size_t)b * total + idx]    = __half2float(src[h * (2 * head_dim) + d]);
+    gate_out[(size_t)b * total + idx] = __half2float(src[h * (2 * head_dim) + head_dim + d]);
+}
+
+__global__ void swiglu_f16_to_fp16_kernel(const __half* __restrict__ g, const __half* __restrict__ u,
+                                          __half* __restrict__ out, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float gv = __half2float(g[i]);
+    float uv = __half2float(u[i]);
+    out[i] = __float2half(silu_f(gv) * uv);
+}
+
+__global__ void scale_gated_shexp_f16_to_f32_kernel(const __half* __restrict__ shexp_f16,
+                                                    float* __restrict__ block_out,
+                                                    const float* __restrict__ cur,
+                                                    const float* __restrict__ gate_w,
+                                                    int N, int D) {
+    int b = blockIdx.x;
+    int tid = threadIdx.x;
+    if (b >= N) return;
+    const float* c = cur + (size_t)b * D;
+    float sum = 0.0f;
+    for (int i = tid; i < D; i += 256) sum += c[i] * gate_w[i];
+    sum = warp_reduce_sum(sum);
+    __shared__ float smem[8];
+    int lane = tid & 31, wid = tid >> 5;
+    if (lane == 0) smem[wid] = sum;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? smem[lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0) smem[0] = sigmoid_f(v);
+    }
+    __syncthreads();
+    float gate = smem[0];
+    const __half* src = shexp_f16 + (size_t)b * D;
+    float* dst = block_out + (size_t)b * D;
+    for (int i = tid; i < D; i += 256) dst[i] = __half2float(src[i]) * gate;
 }
 
 __global__ void rope_neox_partial_batched_kernel(float* __restrict__ x, int B, int n_head, int head_dim,
@@ -2081,6 +2364,94 @@ __global__ void flash_prefill_accum_o_kernel(float* __restrict__ O_acc, const fl
     O_acc[idx] = O_acc[idx] * a + O_tile[idx];
 }
 
+// Ada 2x-rate FP16-score online softmax tile (reads FP16 scores, writes FP16 probs -> 2x less VRAM traffic!)
+__global__ void flash_prefill_softmax_tile_f16_kernel(
+    const __half* __restrict__ S_tile, // [M, T] FP16
+    __half* __restrict__ P_tile,       // [M, T] FP16
+    float* __restrict__ m_row,         // [M]
+    float* __restrict__ l_row,         // [M]
+    float* __restrict__ alpha_row,     // [M]
+    int pos0, int t0, int T)
+{
+    int r = blockIdx.x;
+    int b = r >> 3;
+    int causal_lim = pos0 + b;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int wid  = tid >> 5;
+    const __half* sr = S_tile + (size_t)r * T;
+    __half* pr       = P_tile + (size_t)r * T;
+
+    float local_m = -FLT_MAX;
+    for (int j = tid; j < T; j += 256) {
+        if (t0 + j <= causal_lim) local_m = fmaxf(local_m, __half2float(sr[j]));
+    }
+    __shared__ float smem[8];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) local_m = fmaxf(local_m, __shfl_down_sync(0xffffffff, local_m, off));
+    if (lane == 0) smem[wid] = local_m;
+    __syncthreads();
+    if (wid == 0) {
+        float bm = (lane < 8) ? smem[lane] : -FLT_MAX;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) bm = fmaxf(bm, __shfl_down_sync(0xffffffff, bm, off));
+        if (lane == 0) smem[0] = bm;
+    }
+    __syncthreads();
+    float m_tile = smem[0];
+
+    float m_old = m_row[r];
+    if (m_tile <= -1e30f) {
+        for (int j = tid; j < T; j += 256) pr[j] = __float2half(0.0f);
+        if (tid == 0) alpha_row[r] = 1.0f;
+        return;
+    }
+
+    float m_new = fmaxf(m_old, m_tile);
+    float alpha = (m_old > -1e30f) ? expf(m_old - m_new) : 0.0f;
+
+    float local_l = 0.0f;
+    for (int j = tid; j < T; j += 256) {
+        float p = (t0 + j <= causal_lim) ? expf(__half2float(sr[j]) - m_new) : 0.0f;
+        pr[j] = __float2half(p);
+        local_l += p;
+    }
+    local_l = warp_reduce_sum(local_l);
+    if (lane == 0) smem[wid] = local_l;
+    __syncthreads();
+    if (wid == 0) {
+        float bl = (lane < 8) ? smem[lane] : 0.0f;
+        bl = warp_reduce_sum(bl);
+        if (lane == 0) {
+            m_row[r] = m_new;
+            l_row[r] = l_row[r] * alpha + bl;
+            alpha_row[r] = alpha;
+        }
+    }
+}
+
+__global__ void flash_prefill_accum_o_f16_kernel(float* __restrict__ O_acc, const __half* __restrict__ O_tile,
+                                                 const float* __restrict__ alpha_row, int M) {
+    int r = blockIdx.x;
+    int d = threadIdx.x;
+    float a = alpha_row[r];
+    size_t idx = (size_t)r * 256 + d;
+    O_acc[idx] = O_acc[idx] * a + __half2float(O_tile[idx]);
+}
+
+__global__ void flash_prefill_finalize_o_f16_kernel(const float* __restrict__ O_acc, const float* __restrict__ l_row,
+                                                    const float* __restrict__ gate, __half* __restrict__ out_f16,
+                                                    int B, int hkv) {
+    int r = blockIdx.x;
+    int d = threadIdx.x;
+    int b = r >> 3;
+    int g = r & 7;
+    int hq = hkv * 8 + g;
+    size_t out_idx = ((size_t)b * 16 + hq) * 256 + d;
+    float inv_l = 1.0f / fmaxf(l_row[r], 1e-9f);
+    out_f16[out_idx] = __float2half((O_acc[(size_t)r * 256 + d] * inv_l) * sigmoid_f(gate[out_idx]));
+}
+
 __global__ void fill_float_kernel(float* __restrict__ dst, float val, int N) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < N) dst[i] = val;
@@ -2323,6 +2694,16 @@ __global__ void scatter_add_weighted_kernel(const float* __restrict__ src, const
     if (i >= D || r >= m) return;
     int t = tok_idx[r];
     Y[(size_t)t * D + i] += weights[r] * src[(size_t)r * D + i];
+}
+
+// FP16-input weighted scatter-add for Ada 2x-rate CUBLAS_COMPUTE_16F MoE down projection!
+__global__ void scatter_add_weighted_f16_kernel(const __half* __restrict__ src, const int* __restrict__ tok_idx,
+                                                const float* __restrict__ weights, float* __restrict__ Y, int m, int D) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int r = blockIdx.y;
+    if (i >= D || r >= m) return;
+    int t = tok_idx[r];
+    Y[(size_t)t * D + i] += weights[r] * __half2float(src[(size_t)r * D + i]);
 }
 
 // Batched Shared Expert gated add: Grid = (B), Block = 256
