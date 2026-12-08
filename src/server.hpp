@@ -398,6 +398,18 @@ inline BuiltPrompt build_qwen4_prompt(const JsonVal& req, bool default_thinking)
         s += "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
              "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
     }
+    if (const auto* rf = req.get("response_format")) {
+        std::string rft = rf->str("type");
+        if (rft == "json_schema") {
+            const auto* js = rf->get("json_schema");
+            const auto* sch = (js && js->is_obj()) ? js->get("schema") : nullptr;
+            if (sch) {
+                s += "\n\nRespond ONLY with a single valid JSON object matching this JSON Schema (no markdown fences, no commentary):\n" + sch->dump();
+            }
+        } else if (rft == "json_object") {
+            s += "\n\nRespond ONLY with a single valid JSON object (no markdown fences, no commentary).";
+        }
+    }
     s += "<|im_end|>\n";
 
     // 2. Render messages (mapping developer -> system, preserving leading system messages inside sys_prefix!)
@@ -730,6 +742,26 @@ inline void run_server(Qwen4Engine& engine, const BPETokenizer& tok,
 
         if (method == "GET" && (path == "/v1/models" || path == "/models" || path == "/health")) {
             std::string json = "{\"object\":\"list\",\"data\":[{\"id\":\"Qwen4-35B-A3B\",\"object\":\"model\",\"owned_by\":\"local\"}]}";
+            send_all(cfd, "HTTP/1.1 200 OK\r\n" + cors + "Content-Type: application/json\r\nContent-Length: " +
+                          std::to_string(json.size()) + "\r\nConnection: close\r\n\r\n" + json);
+            close(cfd);
+            continue;
+        }
+
+        if (method == "GET" && (path == "/v1/stats" || path == "/stats")) {
+            char buf[512];
+            snprintf(buf, sizeof(buf),
+                     "{\"version\":\"2.0.0\",\"kv_format\":\"%s\",\"max_ctx\":%d,\"active_tokens\":%zu,"
+                     "\"kv_pages\":%zu,\"parked_sessions\":%zu,\"expert_cache_hit_pct\":%.1f,"
+                     "\"expert_slots_active\":%d,\"dflash2_enabled\":%s,\"dflash2_accept_pct\":%.1f,"
+                     "\"lora_enabled\":%s,\"l2_hints_enabled\":%s}",
+                     engine.kv_fmt_name(), engine.max_ctx, engine.token_history.size(),
+                     engine.h_kv_pages.size(), engine.parked_sessions.size(),
+                     engine.expert_cache.hit_rate(), engine.expert_cache.num_slots,
+                     engine.dflash.loaded ? "true" : "false", engine.mtp_accept_rate(),
+                     engine.lora_rank > 0 ? "true" : "false",
+                     engine.l2_hints_enabled ? "true" : "false");
+            std::string json(buf);
             send_all(cfd, "HTTP/1.1 200 OK\r\n" + cors + "Content-Type: application/json\r\nContent-Length: " +
                           std::to_string(json.size()) + "\r\nConnection: close\r\n\r\n" + json);
             close(cfd);

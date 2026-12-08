@@ -342,7 +342,7 @@ textarea#input::placeholder { color: var(--muted); }
     <div class="ctx-bar"><div class="ctx-fill" id="ctxFill"></div></div>
     <div class="ctx-row" style="margin-top:2px;">
       <span>Engine</span>
-      <span style="color:var(--text-dim)">CUDA · k8v4 · DFlash2</span>
+      <span id="engMeta" style="color:var(--text-dim)">CUDA · tq4 · DFlash2</span>
     </div>
   </div>
 </aside>
@@ -354,7 +354,7 @@ textarea#input::placeholder { color: var(--muted); }
       <div class="brand">
         <span class="dot"></span>
         <span>Qwen4-35B-A3B</span>
-        <span class="badge">v1.3 · 512K tq4</span>
+        <span class="badge" id="verBadge">v2.0 · 512K tq4</span>
       </div>
     </div>
     <div class="hdr-right">
@@ -655,7 +655,7 @@ function renderEmpty() {
     <div class="empty">
       <div class="empty-logo">Q4</div>
       <h2>Qwen4-35B-A3B Local Studio</h2>
-      <p>Custom C++20 / CUDA + AVX-VNNI engine running on RTX 4080 12GB with Elastic WHT-rotated tq4 512K KV Cache, L2 Persistence, Multi-Session KV Parking, and DFlash2 speculative decoding.</p>
+      <p>Custom C++20 / CUDA + AVX-VNNI v2.0 engine running on RTX 4080 12GB — 4,000+ tok/s prefill, Elastic WHT tq4 512K KV, L2 Persistence, Multi-Session Parking, JSON Schema, and Global v3.1 LoRA.</p>
       <div class="prompt-grid">
         <button class="prompt-card" data-q="Explain concisely how MoE expert caching, DFlash2 speculative decoding, and k8v4 Elastic KV enable fast 35B inference on a 12GB GPU.">
           <strong>Engine Architecture</strong>
@@ -908,6 +908,7 @@ async function streamReply(c) {
     }
     if (!aiMsg.content && !aiMsg.reasoning) c.messages.pop();
     saveState();
+    refreshStats();
     controller = null;
     sendBtn.textContent = 'Send';
     sendBtn.classList.remove('stop');
@@ -915,6 +916,15 @@ async function streamReply(c) {
   }
 }
 
+function refreshStats() {
+  fetch('/v1/stats').then(r => r.json()).then(s => {
+    const meta = document.getElementById('engMeta');
+    if (meta) meta.textContent = `${s.kv_format} · Hit ${s.expert_cache_hit_pct}% · ${s.lora_enabled ? 'LoRA' : 'Base'}`;
+    const b = document.getElementById('verBadge');
+    if (b) b.textContent = `v2.0 · ${Math.round(s.max_ctx / 1024)}K ${s.kv_format}`;
+  }).catch(() => {});
+}
+refreshStats();
 renderSidebar();
 renderMessages();
 </script>
